@@ -5,7 +5,7 @@ A Vulkan driver layer that makes Minecraft Java 26.4+ run faster, and at all, on
 Made for and tested on exactly one phone: ARM driver r44p1, Android 17 custom ROM, Minecraft 26.4.1. Other devices are untested. Not affiliated with ARM, Mojang, Xiaomi or Zalith. Called MaliVK until 2026-12-26; [nanofuxion/malivk](https://github.com/nanofuxion/malivk) is an unrelated project.
 
 ## Use
-Build and install the plugin, restart Zalith, then select DuchampVK as the driver and Vulkan as the graphics API, both in the general settings and in each game version that has its own.
+Install the APK from the [latest release](https://github.com/rcdri/duchampvk/releases/latest), restart Zalith, then select DuchampVK as the driver and Vulkan as the graphics API, both in the general settings and in each game version that has its own.
 
 ## What the layer does (`driver/src/duchampvk.c`, `pull.h`)
 - Provides `VK_EXT_vertex_attribute_divisor`, the only thing Minecraft 26.4.1 requires that ARM's r44p1 driver lacks. Only divisor 1 works; vanilla uses nothing else.
@@ -35,9 +35,8 @@ CPU cost of the layer: about 110 ns per draw on top of ARM's 730 ns, about 230 n
 Tuned for a power-saving thermal profile: GPU at most 582 MHz, CPU 1.7-1.9 GHz, sometimes a big core switched off. The project never changes the thermal profile, and should not.
 
 ## Commands
-- `plugin/build.sh` builds the driver and the APK, in Termux. It needs clang, aapt, apksigner, zipalign, a JDK, `android.jar` (API 36) under `~/Android/Sdk`, and Zalith's source in `launcher/`:
-  `git clone https://github.com/ZalithLauncher/ZalithLauncher2 launcher && git -C launcher checkout be191e5d7c318ce0d8bb99ece44e6d91d7dadd79`
-  The first build creates a signing key, `plugin/signing.p12` and `signing.pass`. Keep both, updates need the same key, and never commit them.
+- `plugin/build.sh` builds the driver and the APK, in Termux. It needs git, clang, aapt, apksigner, zipalign, a JDK and `android.jar` (API 36) under `~/Android/Sdk`; it downloads Zalith's source into `launcher/` by itself. The first build creates a signing key, `plugin/signing.p12` and `signing.pass`. Keep both, updates need the same key, and never commit them.
+- Every merge to `main` builds and publishes a release (`.github/workflows/release.yml`), signed with the repository secrets `SIGNING_P12_BASE64` and `SIGNING_PASS`. The version is `plugin/version` plus the number of merges on `main`. GitHub has no Mali GPU: run the tests below on the phone before merging driver changes.
 - `driver/build.sh` builds only the driver, plus the benchmark if its shaders exist (next line).
 - `driver/bench/mkshaders.py <assets/minecraft/shaders from the client jar> driver/bench/gen` regenerates the benchmark shaders (Mojang's files, local use only).
 - `driver/bench/compare.sh 50 3 1 -- stock=DUCHAMPVK_SYNC=full,DUCHAMPVK_PULL=texel:./libvulkan_duchampvk.so new=A=1:./libvulkan_duchampvk.so` compares at a locked GPU clock (root), then unlocks it. It reports the 20th percentile frame, because whatever is on screen shares the GPU; use 6 or more rounds.

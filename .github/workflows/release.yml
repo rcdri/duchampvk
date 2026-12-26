@@ -1,0 +1,68 @@
+# Every merge to main builds the plugin and publishes it as a release. Pull requests are only built, as a check.
+name: release
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: write   # to create the release; pull requests from forks get a read-only token and no secrets
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Get the source
+        run: |
+          git clone -q "https://github.com/$GITHUB_REPOSITORY" .
+          git fetch -q origin "$GITHUB_SHA" && git checkout -q "$GITHUB_SHA"
+
+      - name: Set up the Android tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          bin="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          { echo "CC=$bin/clang"; echo "CXX=$bin/clang++"; echo "STRIP=$bin/llvm-strip"; echo "READELF=$bin/llvm-readelf"
+            echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-36/android.jar"; } >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/build-tools/36.0.0" >> "$GITHUB_PATH"
+
+      - name: Get the signing key
+        if: github.event_name == 'push'
+        env:
+          P12: ${{ secrets.SIGNING_P12_BASE64 }}
+          PASS: ${{ secrets.SIGNING_PASS }}
+        run: |
+          [ -n "$P12" ] && [ -n "$PASS" ] || { echo "::error::The signing secrets are missing"; exit 1; }
+          umask 077; printf %s "$P12" | base64 -d > plugin/signing.p12; printf '%s\n' "$PASS" > plugin/signing.pass
+
+      - name: Build
+        run: plugin/build.sh
+
+      - name: Check the result
+        env:
+          # The certificate of every release so far. Android refuses an update signed with another one.
+          CERT: c6e4ef48db94b46ed6cdf8965945d3c6e40c69d8f05254270fddb81647dc8bc6
+        run: |
+          "$READELF" -h plugin/out/lib/arm64-v8a/libvulkan_duchampvk.so | grep -q AArch64
+          "$READELF" -W --dyn-syms plugin/out/lib/arm64-v8a/libvulkan_duchampvk.so | grep -qw HMI
+          aapt dump badging plugin/duchampvk-plugin.apk | grep "^package: name='local.duchampvk'"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then apksigner verify --print-certs plugin/duchampvk-plugin.apk | grep -q "$CERT" || { echo "::error::Signed with the wrong key"; exit 1; }; fi
+
+      - name: Publish the release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(cat plugin/out/version); apk=duchampvk-$v.apk; cp plugin/duchampvk-plugin.apk "$apk"
+          cat > notes.md <<END
+          Install the APK, restart Zalith Launcher 2, then select **DuchampVK $v** as the driver, in the general settings and in each version that has its own.
+
+          For the POCO X6 Pro (Mali-G615) and Minecraft 26.4.1. Built automatically; not tested on a phone.
+
+          SHA-256: \`$(sha256sum "$apk" | cut -d' ' -f1)\`
+          Contains \`liblinkerhook.so\` (GPL-3.0), built from [this version of Zalith Launcher 2](https://github.com/ZalithLauncher/ZalithLauncher2/tree/$(cat plugin/out/zalith)).
+          END
+          gh release create "v$v" "$apk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "DuchampVK $v" --notes-file notes.md --generate-notes
+
+      - name: Remove the signing key
+        if: always()
+        run: rm -f plugin/signing.p12 plugin/signing.pass
