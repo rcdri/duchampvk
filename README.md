@@ -15,6 +15,7 @@ Install the APK from the [latest release](https://github.com/rcdri/duchampvk/rel
 - Skips the zero-weight samples in RGSS texture filtering, which the Fancy preset turns on (`src/rgss.h`). Not bit-exact: 3 of 72.8 million pixels differ, by 1/255.
 - Raises the render thread's priority and keeps it on the big cores (`boost()`). While terrain loads, chunk builders fill every core; the render thread then queues for a core or gets stuck on an A510. Children are reset to normal priority and all cores.
 - Buffer copies that share no bytes do not wait for each other (`before_copy()`): 100 uploads of 32 KB per frame cost 2.7 ms less; no clear change at the game's usual 17.
+- Shades the blur behind menus in blocks of 2x2 pixels (`VK_KHR_fragment_shading_rate`, only `post/box_blur`): its six passes take 3.5 instead of 10.6 ms (`driver/bench/blur.c`). Not exact: 0.9/255 average difference, 42 dB PSNR.
 - Lets only the final copy wait for a swapchain image (the game makes all GPU work wait).
 - Keeps a pipeline cache on disk (the game does not).
 
@@ -45,7 +46,7 @@ Tuned for a power-saving thermal profile: GPU at most 582 MHz, CPU 1.7-1.9 GHz, 
 - `driver/out/pulltest in.spv out.spv` runs the shader rewrite alone; check the result with `spirv-val`.
 
 ## Switches (root; reset on reboot)
-`setprop debug.duchampvk.sync full` turns barrier narrowing off (try this first if something renders wrong), `debug.duchampvk.prio 0` (or `nice`: priority only), `debug.duchampvk.copies 0`, `debug.duchampvk.rgss 0` (try this if textures look wrong with RGSS), `debug.duchampvk.rename 0` (try this if camera or menus jitter), `debug.duchampvk.pull texel` (try this if terrain looks wrong), `debug.duchampvk.cache 0`, `debug.duchampvk.stats 1`. Output: `logcat -s duchampvk`.
+`setprop debug.duchampvk.sync full` turns barrier narrowing off (try this first if something renders wrong), `debug.duchampvk.prio 0` (or `nice`: priority only), `debug.duchampvk.copies 0`, `debug.duchampvk.blur 0` (try this if the background of menus looks wrong), `debug.duchampvk.rgss 0` (try this if textures look wrong with RGSS), `debug.duchampvk.rename 0` (try this if camera or menus jitter), `debug.duchampvk.pull texel` (try this if terrain looks wrong), `debug.duchampvk.cache 0`, `debug.duchampvk.stats 1`. Output: `logcat -s duchampvk`.
 
 ## Tried and rejected (measured 2026-12-25)
 - Mesa PanVK 26.3.1: 3.6x slower than ARM's driver on the first benchmark.
