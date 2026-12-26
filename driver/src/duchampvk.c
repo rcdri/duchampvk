@@ -17,6 +17,7 @@
 //   rename  = 1 | 0          (uniform buffer renaming)
 //   copies  = 1 | 0          (buffer copies that do not overlap do not wait for each other)
 //   prio    = 1 | nice | 0   (render thread: higher priority than the chunk builders and kept on the big cores; nice: priority only)
+//   blur    = 1 | 0          (menu background blur: shade blocks of 2x2 pixels)
 //   vstore  = 1 | 0          (report vertexPipelineStoresAndAtomics, which Iris requires; see fake_vstore)
 //   rgss    = 1 | 0          (skip zero-weight samples in RGSS filtering, see rgss.h)
 //   pull    = ssbo | texel   (how terrain vertices are fetched, see pull.h)
@@ -85,7 +86,7 @@ static bool setting_is(const char* name, const char* value, bool dflt) {
     return setting(name, v) ? !strcmp(v, value) : dflt;
 }
 
-static struct { bool narrow, cache, stats, broken, pull, rename, rgss, copies, prio, pin, vstore; } cfg;   // broken: test-only, drops a needed dependency
+static struct { bool narrow, cache, stats, broken, pull, rename, rgss, copies, prio, pin, vstore, blur; } cfg;   // broken: test-only, drops a needed dependency
 
 // ---------------------------------------------------------------- real driver
 static struct hwvulkan_device* real_dev;
@@ -536,6 +537,24 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateBufferView(VkDevice d, const VkBuf
 }
 static VKAPI_ATTR void VKAPI_CALL h_DestroyBufferView(VkDevice d, VkBufferView v, const VkAllocationCallbacks* a) { map_del(&m_bview, (uint64_t)v); r_DestroyBufferView(d, v, a); }
 
+// ---------------------------------------------------------------- menu background blur
+// The blur behind menus is six full-screen passes of post/box_blur at full resolution. This GPU can shade blocks of 2x2
+// pixels at once, which cuts the six passes from 10.4 to 3.4 ms; the average difference in a blurred picture is below 1/255.
+// Only that shader is touched, recognised by the names in it. entity_outline_box_blur is another shader and stays sharp.
+static map_t m_blur = MAP;
+static bool have_rate;   // the device was created with pipelineFragmentShadingRate
+static bool is_menu_blur(const uint32_t* w, size_t n) {
+    bool config = false, radius = false;
+    for (size_t i = 5; i < n && w[i] >> 16 && i + (w[i] >> 16) <= n && (w[i] & 0xffff) != OpFunction; i += w[i] >> 16) {
+        if ((w[i] & 0xffff) != OpName || w[i] >> 16 < 3) continue;
+        size_t max = ((w[i] >> 16) - 2) * 4; const char* s = (const char*)(w + i + 2);
+        config |= max > 10 && !strncmp(s, "BlurConfig", max); radius |= max > 12 && !strncmp(s, "actualRadius", max);
+    }
+    return config && radius;
+}
+static const VkPipelineFragmentShadingRateStateCreateInfoKHR rate_2x2 = {VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR, NULL, {2, 2},
+    {VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR}};
+
 // ---------------------------------------------------------------- terrain vertex fetch: shader side
 typedef struct { pull_t p; size_t n; uint32_t code[]; } mod_t;
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateShaderModule(VkDevice d, const VkShaderModuleCreateInfo* i, const VkAllocationCallbacks* a, VkShaderModule* out) {
@@ -547,13 +566,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateShaderModule(VkDevice d, const VkS
     }
     VkResult r = r_CreateShaderModule(d, &ci, a, out);
     if (code) { free(code); if (r != VK_SUCCESS) r = r_CreateShaderModule(d, i, a, out); return r; }   // a fragment shader: nothing below applies
+    if (r == VK_SUCCESS && have_rate && is_menu_blur(i->pCode, i->codeSize / 4)) { map_put(&m_blur, (uint64_t)*out, 1); return r; }
     if (r == VK_SUCCESS && cfg.pull && pull_scan(i->pCode, i->codeSize / 4, &p)) {
         mod_t* m = malloc(sizeof *m + i->codeSize);
         if (m) { m->p = p; m->n = i->codeSize / 4; memcpy(m->code, i->pCode, i->codeSize); if (!map_put(&m_module, (uint64_t)*out, (uint64_t)m)) free(m); }
     }
     return r;
 }
-static VKAPI_ATTR void VKAPI_CALL h_DestroyShaderModule(VkDevice d, VkShaderModule s, const VkAllocationCallbacks* a) { free((void*)map_del(&m_module, (uint64_t)s)); r_DestroyShaderModule(d, s, a); }
+static VKAPI_ATTR void VKAPI_CALL h_DestroyShaderModule(VkDevice d, VkShaderModule s, const VkAllocationCallbacks* a) { map_del(&m_blur, (uint64_t)s); free((void*)map_del(&m_module, (uint64_t)s)); r_DestroyShaderModule(d, s, a); }
 static VkShaderModule pull_module(VkDevice d, VkShaderModule s, VkPipelineLayout l) {   // VK_NULL_HANDLE: keep the original shader
     mod_t* m = (mod_t*)map_get(&m_module, (uint64_t)s); uint64_t v[3]; VkShaderModule out = VK_NULL_HANDLE;
     if (!m || m->p.set > 2 || !map_get3(&m_layout, (uint64_t)l, v) || !v[m->p.set] || MIRROR_FROM(v[m->p.set]) != m->p.binding) return out;
@@ -633,7 +653,7 @@ static void pc_open(VkDevice d, const uint8_t uuid[VK_UUID_SIZE]) {
 // ---------------------------------------------------------------- pipelines: drop divisor state, attach the cache
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* in, const VkAllocationCallbacks* a, VkPipeline* out) {
     enum { MAXS = 5 };
-    struct { VkPipelineVertexInputStateCreateInfo vi; VkPipelineShaderStageCreateInfo st[MAXS]; VkShaderModule tmp; }* x = calloc(n, sizeof *x);
+    struct { VkPipelineVertexInputStateCreateInfo vi; VkPipelineShaderStageCreateInfo st[MAXS]; VkShaderModule tmp; VkPipelineFragmentShadingRateStateCreateInfoKHR rate; }* x = calloc(n, sizeof *x);
     VkGraphicsPipelineCreateInfo* ci = malloc(n * sizeof *ci);
     if (!x || !ci) { free(x); free(ci); return VK_ERROR_OUT_OF_HOST_MEMORY; }
     memcpy(ci, in, n * sizeof *ci);
@@ -645,6 +665,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateGraphicsPipelines(VkDevice d, VkPi
             for (uint32_t k = 0; k < q->vertexBindingDivisorCount; k++)
                 if (q->pVertexBindingDivisors[k].divisor != 1) LOG("unsupported vertex divisor %u: instanced geometry will be wrong", q->pVertexBindingDivisors[k].divisor);
             x[i].vi = *in[i].pVertexInputState; x[i].vi.pNext = q->pNext; ci[i].pVertexInputState = &x[i].vi;
+        }
+        for (uint32_t k = 0; have_rate && k < in[i].stageCount; k++) {
+            if (in[i].pStages[k].stage != VK_SHADER_STAGE_FRAGMENT_BIT || !in[i].pStages[k].module || !map_get(&m_blur, (uint64_t)in[i].pStages[k].module)) continue;
+            x[i].rate = rate_2x2; x[i].rate.pNext = in[i].pNext; ci[i].pNext = &x[i].rate;
+            static atomic_bool said; if (!atomic_exchange(&said, true)) LOG("menu blur: shaded in blocks of 2x2 pixels");
         }
         for (uint32_t k = 0; cfg.pull && k < in[i].stageCount && in[i].stageCount <= MAXS; k++) {
             if (in[i].pStages[k].stage != VK_SHADER_STAGE_VERTEX_BIT || !in[i].pStages[k].module || !(x[i].tmp = pull_module(d, in[i].pStages[k].module, in[i].layout))) continue;
@@ -985,10 +1010,23 @@ static VKAPI_ATTR void VKAPI_CALL h_GetPhysicalDeviceProperties2(VkPhysicalDevic
         if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT)
             ((VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*)s)->maxVertexAttribDivisor = 1;
 }
+// Can we add VK_KHR_fragment_shading_rate to this device? Not if the application already uses it itself.
+static bool rate_available(VkPhysicalDevice p, const VkDeviceCreateInfo* in) {
+    for (const VkBaseInStructure* s = in->pNext; s; s = s->pNext) if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR) return false;
+    for (uint32_t k = 0; k < in->enabledExtensionCount; k++) if (!strcmp(in->ppEnabledExtensionNames[k], VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME)) return false;
+    uint32_t n = 0; bool has = false; r_EnumerateDeviceExtensionProperties(p, NULL, &n, NULL);
+    VkExtensionProperties* e = malloc((n + 1) * sizeof *e);
+    if (e && r_EnumerateDeviceExtensionProperties(p, NULL, &n, e) == VK_SUCCESS) for (uint32_t k = 0; k < n; k++) has |= !strcmp(e[k].extensionName, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME);
+    free(e);
+    if (!has) return false;
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR r = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR}; VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &r};
+    r_GetPhysicalDeviceFeatures2(p, &f);
+    return r.pipelineFragmentShadingRate;
+}
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDevice(VkPhysicalDevice p, const VkDeviceCreateInfo* in, const VkAllocationCallbacks* a, VkDevice* out) {
     uint32_t n = 0; h_EnumerateDeviceExtensionProperties(p, NULL, &n, NULL);   // makes sure fake_divisor is known
     VkDeviceCreateInfo ci = *in;
-    const char** ext = malloc((in->enabledExtensionCount + 1) * sizeof *ext);
+    const char** ext = malloc((in->enabledExtensionCount + 2) * sizeof *ext);
     if (!ext) return VK_ERROR_OUT_OF_HOST_MEMORY;
     ci.enabledExtensionCount = 0;
     for (uint32_t i = 0; i < in->enabledExtensionCount; i++)
@@ -1006,7 +1044,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDevice(VkPhysicalDevice p, const V
         if (f2) f2->features.vertexPipelineStoresAndAtomics = VK_FALSE;
         if (f2 || (in->pEnabledFeatures && in->pEnabledFeatures->vertexPipelineStoresAndAtomics)) LOG("vertex shader writes: enabled although the driver does not report them");
     }
+    VkPhysicalDeviceFragmentShadingRateFeaturesKHR rate = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_FEATURES_KHR};
+    have_rate = cfg.blur && rate_available(p, in);
+    if (have_rate) { rate.pipelineFragmentShadingRate = VK_TRUE; rate.pNext = (void*)ci.pNext; ci.pNext = &rate; ext[ci.enabledExtensionCount++] = VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME; }
     VkResult r = r_CreateDevice(p, &ci, a, out);
+    if (r != VK_SUCCESS && have_rate) { have_rate = false; ci.pNext = rate.pNext; ci.enabledExtensionCount--; r = r_CreateDevice(p, &ci, a, out); }   // never fail because of an extra
     if (f2) f2->features.vertexPipelineStoresAndAtomics = VK_TRUE;
     if (cut && prev) prev->pNext = cut;
     free(ext);
@@ -1039,10 +1081,10 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL h_GetInstanceProcAddr(VkInstance
 #define HK(n) {"vk" #n, (PFN_vkVoidFunction)h_##n}, {"vk" #n "KHR", (PFN_vkVoidFunction)h_##n}
 static const struct { const char* name; PFN_vkVoidFunction fn; } inst_hooks[] = {
     H(EnumerateDeviceExtensionProperties), H(GetPhysicalDeviceFeatures), HK(GetPhysicalDeviceFeatures2), HK(GetPhysicalDeviceProperties2), H(CreateDevice), H(GetInstanceProcAddr), H(GetDeviceProcAddr)
-}, dev_hooks[] = { H(CreateShaderModule), H(GetDeviceProcAddr), H(DestroyDevice), H(CreateGraphicsPipelines) }, stat_hooks[] = { HK(WaitSemaphores), H(WaitForFences), H(AllocateMemory) }, submit_hooks[] = { H(QueueSubmit), HK(QueueSubmit2) }, both_hooks[] = { H(UpdateDescriptorSets), H(CreateBuffer) }, ren_hooks[] = {
+}, dev_hooks[] = { H(CreateShaderModule), H(DestroyShaderModule), H(GetDeviceProcAddr), H(DestroyDevice), H(CreateGraphicsPipelines) }, stat_hooks[] = { HK(WaitSemaphores), H(WaitForFences), H(AllocateMemory) }, submit_hooks[] = { H(QueueSubmit), HK(QueueSubmit2) }, both_hooks[] = { H(UpdateDescriptorSets), H(CreateBuffer) }, ren_hooks[] = {
     H(DestroyBuffer), H(MapMemory), H(UnmapMemory), H(FreeMemory), H(BindBufferMemory), HK(BindBufferMemory2), H(CmdCopyBuffer), HK(CmdCopyBuffer2), H(CmdUpdateBuffer), H(CmdFillBuffer), H(QueueSubmit), HK(QueueSubmit2), HK(CreateDescriptorUpdateTemplate)
 }, pull_hooks[] = {
-    H(DestroyShaderModule), H(CreatePipelineLayout), H(DestroyPipelineLayout), H(DestroyDescriptorSetLayout), H(CreateDescriptorPool), H(AllocateDescriptorSets),
+    H(CreatePipelineLayout), H(DestroyPipelineLayout), H(DestroyDescriptorSetLayout), H(CreateDescriptorPool), H(AllocateDescriptorSets),
     H(CreateBufferView), H(DestroyBufferView), HK(GetDeviceBufferMemoryRequirements), H(CreateDescriptorSetLayout)
 }, sync_hooks[] = {
     H(AllocateCommandBuffers), H(BeginCommandBuffer), H(EndCommandBuffer), H(CreateDescriptorSetLayout), H(CreateFramebuffer), H(DestroyFramebuffer),
@@ -1143,6 +1185,7 @@ static void init(void) {
     cfg.copies = cfg.narrow && !setting_is("copies", "0", false);
     cfg.prio = !setting_is("prio", "0", false); cfg.pin = cfg.prio && !setting_is("prio", "nice", false);
     cfg.vstore = !setting_is("vstore", "0", false);
+    cfg.blur = !setting_is("blur", "0", false);
     cfg.rgss = !setting_is("rgss", "0", false);
     cfg.pull = !setting_is("pull", "texel", false);
     cfg.stats = setting_is("stats", "1", false);

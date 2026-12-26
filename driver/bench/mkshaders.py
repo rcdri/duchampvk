@@ -35,3 +35,8 @@ C = dict(T, ALPHA_CUTOUT='0.5')
 build('mc_vs', 'core/terrain.vsh', 'vert', T)
 for s, d in (('solid', T), ('cutout', C)):
     build(f'mc_{s}', 'core/terrain.fsh', 'frag', d); build(f'mc_{s}16', 'core/terrain.fsh', 'frag', d, fp16)
+# The menu background blur, with its uniforms as push constants, for blur.c
+t = (src / 'post/box_blur.fsh').read_text().lstrip()
+t = re.sub(r'#version 330\n#extension.*\n', '#version 450\n', t).replace('#include <minecraft:globals.glsl>', 'layout(push_constant) uniform BlurConfig { vec2 BlurDir; float Radius; int MenuBlurRadius; vec2 InSize; };')
+t = re.sub(r'layout\(std140\) uniform (SamplerInfo|BlurConfig) \{.*?\};', '', t.replace('uniform sampler2D InSampler;', 'layout(set=0,binding=0) uniform sampler2D InSampler;'), flags=re.S)
+(out / 'box_blur.frag').write_text(t)

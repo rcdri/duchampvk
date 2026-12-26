@@ -5,6 +5,7 @@ set -eu; cd "$(dirname "$0")"
 CC=${CC:-clang} CXX=${CXX:-clang++} STRIP=${STRIP:-llvm-strip} ANDROID_JAR=${ANDROID_JAR:-$HOME/Android/Sdk/platforms/android-36/android.jar}; export CC
 # Version: plugin/version, then the number of merges on main. Android only accepts updates with a higher code.
 CODE=$(git rev-list --count --first-parent HEAD); VERSION=$(cat version).$CODE
+[ -z "$(git status --porcelain)" ] || VERSION=$VERSION-dev   # built from files that are not committed
 ../driver/build.sh
 rm -rf out; mkdir -p out/lib/arm64-v8a; cp ../driver/out/libvulkan_duchampvk.so out/lib/arm64-v8a/
 # Zalith looks for liblinkerhook.so next to the driver, so the plugin has to carry it (GPL-3.0, built from this version of Zalith's source).
