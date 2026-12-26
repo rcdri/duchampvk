@@ -1,0 +1,19 @@
+# Signing keys: never commit these
+signing*
+*.p12
+*.pass
+*.jks
+*.keystore
+# Build output
+out/
+*.apk
+*.idsig
+tools/sampler
+# Derived from Minecraft's files (Mojang), made locally by mkshaders.py and variants.py
+driver/bench/gen/
+driver/bench/var/
+# Zalith Launcher 2 source, cloned separately (see README)
+launcher/
+# Unused C++ Vulkan headers
+driver/include/**/*.hpp
+driver/include/**/*.cppm
