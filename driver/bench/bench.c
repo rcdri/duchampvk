@@ -13,8 +13,18 @@
 //                  it (as the instance buffer) in the small passes; BENCH_DYN=2 overwrites the same buffer every frame instead
 // BENCH_CPU=1      time recording 1000 draws, each with a fresh descriptor set like the game (CPU cost of the driver)
 // BENCH_ODD=1      from frame 20 on, sometimes write Projection with vkCmdUpdateBuffer instead of a copy
+// BENCH_SCREEN=1   with BENCH_VERIFY: check the copy that goes to the screen instead of the image it is made from;
+//                  =2: from frame 15 on, sometimes copy a part first; =3: sometimes copy a small part again afterwards
+// BENCH_DRAWN=1    draw the final picture onto the screen image instead of copying it; BENCH_DRAWN=2: leave this step out
+// BENCH_FREE=1     with BENCH_VERIFY: do not read back every frame, which makes the frames wait for each other. Keep eight
+//                  frames by drawing them into images, then compare all eight
+// BENCH_OWNCACHE=1 create the pipelines with an empty pipeline cache of our own, as Iris does
+// BENCH_IRIS=1     like the game with Iris: a barrier with exact stages in front of every pass, copy and clear as well
 // BENCH_RAW=f      with BENCH_VERIFY: also write every frame as raw RGBA
 // BENCH_UPLOADS=n  terrain streaming: n copies of 32 KB (BENCH_UPKB) to different places at the start of every frame
+// BENCH_LIGHT=n    redraw the lightmap only every n-th frame, as the game does (20 times per second)
+// BENCH_CLEARS=7   the full-screen clears the game does every frame: 1 = an R32F image before the world, 2 = depth before the
+//                  hand pass (load + store), 4 = depth again before the GUI; BENCH_CLEARS=0 draws the hand pass without them
 // BENCH_CHAIN=1    with BENCH_DYN: the vertex data reaches its buffer through copies that overwrite and read each other
 // BENCH_LOAD=n     n background threads that keep the CPU and memory busy, like chunk builders
 // BENCH_WORK=ms    CPU work of the render thread per frame
@@ -52,7 +62,7 @@ static VkInstance I; static VkPhysicalDevice P; static VkDevice D; static VkQueu
  X(BindBufferMemory) X(MapMemory) X(CreateShaderModule) X(CreateDescriptorSetLayout) X(CreatePipelineLayout) X(CreateGraphicsPipelines) X(CreateRenderPass2) X(CreateFramebuffer) \
  X(CreateDescriptorPool) X(AllocateDescriptorSets) X(ResetDescriptorPool) X(UpdateDescriptorSets) X(CreateSampler) X(CreateCommandPool) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
  X(CreateFence) X(WaitForFences) X(ResetFences) X(QueueSubmit) X(QueueSubmit2KHR) X(CmdPipelineBarrier) X(CmdPipelineBarrier2KHR) X(CmdBeginRenderPass2) X(CmdEndRenderPass2) X(CmdBindPipeline) \
- X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexedIndirect) X(CmdDraw) X(CmdBlitImage) X(CmdUpdateBuffer) X(CmdCopyBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
+ X(CmdBindDescriptorSets) X(CmdBindVertexBuffers) X(CmdBindIndexBuffer) X(CmdDrawIndexedIndirect) X(CmdDraw) X(CmdBlitImage) X(CreatePipelineCache) X(CmdClearColorImage) X(CmdClearDepthStencilImage) X(CmdUpdateBuffer) X(CmdCopyBuffer) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
  X(CmdSetViewport) X(CmdSetScissor) X(DeviceWaitIdle) X(GetDeviceQueue) X(DestroyDevice)
 #define DEF(n) static PFN_vk##n n;
 FNS(DEF)
@@ -99,6 +109,7 @@ static VkRenderPass pass(bool depth, bool clear) {
 static VkFramebuffer fb(VkRenderPass r, uint32_t w, uint32_t h, VkImageView a, VkImageView b) { VkImageView v[2] = {a, b}; VkFramebufferCreateInfo i = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = r, .attachmentCount = b ? 2 : 1, .pAttachments = v, .width = w, .height = h, .layers = 1}; VkFramebuffer f; OK(CreateFramebuffer(D, &i, 0, &f)); return f; }
 static VkShaderModule sm(const uint32_t* c, size_t n) { VkShaderModuleCreateInfo i = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = n, .pCode = c}; VkShaderModule m; OK(CreateShaderModule(D, &i, 0, &m)); return m; }
 #define SM(x) sm(x, sizeof x)
+static VkPipelineCache own_cache(void) { static VkPipelineCache c; if (!c && getenv("BENCH_OWNCACHE")) { VkPipelineCacheCreateInfo i = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}; OK(CreatePipelineCache(D, &i, 0, &c)); } return c; }
 static VkPipeline pipe_(VkShaderModule v, VkShaderModule f, VkRenderPass rp, bool terrain, bool depth, bool divisor) {
     VkPipelineShaderStageCreateInfo s[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = 1, .module = v, .pName = "main"}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = 16, .module = f, .pName = "main"}};
     VkVertexInputBindingDescription b = {0, 24, 1};
@@ -111,12 +122,16 @@ static VkPipeline pipe_(VkShaderModule v, VkShaderModule f, VkRenderPass rp, boo
     VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = 15}; VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba};
     VkDynamicState dy[2] = {0, 1}; VkPipelineDynamicStateCreateInfo di = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy};
     VkGraphicsPipelineCreateInfo i = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = s, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &di, .layout = PL, .renderPass = rp};
-    VkPipeline p; OK(CreateGraphicsPipelines(D, 0, 1, &i, 0, &p)); return p;
+    VkPipeline p; OK(CreateGraphicsPipelines(D, own_cache(), 1, &i, 0, &p)); return p;
+}
+static void iris(VkCommandBuffer c, VkPipelineStageFlags2 to) {
+    static int on = -1; if (on < 0) on = getenv("BENCH_IRIS") != NULL; if (!on) return;
+    VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, 0x8002 | 0x900000000ull, 0x1540 | 0x1000, to, 0x8000 | 0x10000}; VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &m}; CmdPipelineBarrier2KHR(c, &d);
 }
 static void full(VkCommandBuffer c) { // exactly what the game emits
     VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, 65536, 98304, 65536, 98304}; VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &m}; CmdPipelineBarrier2KHR(c, &d);
 }
-static void begin(VkCommandBuffer c, VkRenderPass r, VkFramebuffer f, uint32_t w, uint32_t h) {
+static void begin(VkCommandBuffer c, VkRenderPass r, VkFramebuffer f, uint32_t w, uint32_t h) { iris(c, 0x8002);
     VkClearValue cv[2] = {{{{0.5f, 0.7f, 1, 1}}}, {.depthStencil = {1, 0}}}; VkRenderPassBeginInfo i = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = r, .framebuffer = f, .renderArea = {{0, 0}, {w, h}}, .clearValueCount = 2, .pClearValues = cv};
     VkSubpassBeginInfo b = {VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO}; CmdBeginRenderPass2(c, &i, &b); VkViewport v = {0, 0, w, h, 0, 1}; VkRect2D s = {{0, 0}, {w, h}}; CmdSetViewport(c, 0, 1, &v); CmdSetScissor(c, 0, 1, &s);
 }
@@ -139,6 +154,9 @@ static uint64_t crunch(uint32_t* a, size_t n, uint64_t x) { for (int i = 0; i < 
 static void* loadthread(void* p) { if (p == (void*)1) { usleep(900000); cpu_set_t m_; sched_getaffinity(0, sizeof m_, &m_); fprintf(stderr, "background threads: nice %d, %d cores\n", getpriority(PRIO_PROCESS, 0), CPU_COUNT(&m_)); } size_t n = 1 << 20; uint32_t* a = calloc(n, 4); uint64_t x = (uintptr_t)p; for (;;) x = crunch(a, n, x); return NULL; }
 static int cmpd(const void* a, const void* b) { double x = *(const double*)a, y = *(const double*)b; return (x > y) - (x < y); }
 static VkShaderModule smf(const char* dir, const char* f) { char p[512]; snprintf(p, sizeof p, "%s/%s.spv", dir, f); FILE* h = fopen(p, "rb"); if (!h) { perror(p); exit(1); } static uint32_t b[65536]; size_t n = fread(b, 1, sizeof b, h); fclose(h); return sm(b, n); }
+#define CmdCopyBuffer(c, ...) (iris(c, 0x100000000ull), (CmdCopyBuffer)(c, __VA_ARGS__))
+#define CmdClearDepthStencilImage(c, ...) (iris(c, 0x800000000ull), (CmdClearDepthStencilImage)(c, __VA_ARGS__))
+#define CmdClearColorImage(c, ...) (iris(c, 0x800000000ull), (CmdClearColorImage)(c, __VA_ARGS__))
 int main(int ac, char** av) {
     if (getenv("BENCH_LOAD") || getenv("BENCH_WORK")) setpriority(PRIO_PROCESS, 0, 0);   // before the driver sees this thread: Termux starts us at -10
     double secs = ac > 2 ? atof(av[2]) : 4; int passes = ac > 3 ? atoi(av[3]) : 10, copies = ac > 4 ? atoi(av[4]) : 3;
@@ -162,7 +180,7 @@ int main(int ac, char** av) {
     FNS(GET) GetImageSubresourceLayout2EXT = (PFN_vkGetImageSubresourceLayout2EXT)gdpa(D, "vkGetImageSubresourceLayout2EXT"); GetDeviceQueue(D, 0, 0, &Q);
 
 
-    img main0 = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 0x17), main1 = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 0x17), depth = image(W, HH, VK_FORMAT_D32_SFLOAT, 0x27), light = image(16, 16, VK_FORMAT_R8G8B8A8_UNORM, 0x17), swap = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 3);
+    img main0 = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 0x17), main1 = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 0x17), depth = image(W, HH, VK_FORMAT_D32_SFLOAT, 0x27), light = image(16, 16, VK_FORMAT_R8G8B8A8_UNORM, 0x17), swap = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, getenv("BENCH_DRAWN") ? 0x13 : 3);
     mips = 5; img atlas = image(1024, 1024, VK_FORMAT_R8G8B8A8_UNORM, 7); mips = 1;
     VkDeviceSize tvSize = (BAKED * 8 + (VkDeviceSize)MAXF * 2) * 16; buf tv = buffer(tvSize), ib = buffer(16384 * 6 * 4), inst = buffer(GX * GZ * sizeof(inst_t)), ind = buffer(GX * GZ * 40), stage = buffer(6 << 20), ubo = buffer(4096), dynv = buffer(1 << 20), rb = buffer(W * HH * 4);
     // Terrain in the game's format: a table of baked quads, then two uvec4 per face.
@@ -210,7 +228,7 @@ int main(int ac, char** av) {
 
     VkCommandPoolCreateInfo cp = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = 2}; VkCommandPool pool; OK(CreateCommandPool(D, &cp, 0, &pool)); VkCommandBuffer cb[FR * 2 + 1]; VkCommandBufferAllocateInfo ca = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = FR * 2 + 1}; OK(AllocateCommandBuffers(D, &ca, cb));
     VkFence fe[FR]; for (int i = 0; i < FR; i++) { VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = 1}; OK(CreateFence(D, &fi, 0, &fe[i])); }
-    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}; VkCommandBuffer c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi));
+    VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT /* like the game */}; VkCommandBuffer c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi));
 #define INIT(im, asp, lv) do { VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = 0x18000, .newLayout = 1, .srcQueueFamilyIndex = ~0u, .dstQueueFamilyIndex = ~0u, .image = im, .subresourceRange = {asp, 0, lv, 0, 1}}; CmdPipelineBarrier(c, 65536, 65536, 0, 0, 0, 0, 0, 1, &b); } while (0)
     INIT(main0.i, 1, 1); INIT(main1.i, 1, 1); INIT(depth.i, 2, 1); INIT(light.i, 1, 1); INIT(atlas.i, 1, 5);
     CmdCopyBufferToImage(c, stage.b, atlas.i, 1, 5, mc); full(c); OK(EndCommandBuffer(c)); VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c}; OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D));
@@ -238,11 +256,18 @@ int main(int ac, char** av) {
     if (work) { double a = cpu_ms(); while (cpu_ms() - a < 200) { wx = crunch(wk, 1 << 18, wx); wn++; } wn = wn * work / 200; }   // calibrated before the load starts
     for (int i = 0; i < (getenv("BENCH_LOAD") ? atoi(getenv("BENCH_LOAD")) : 0); i++) { pthread_t th; pthread_create(&th, 0, loadthread, (void*)(uintptr_t)(i + 1)); }
     if (getenv("BENCH_LOAD")) { cpu_set_t m_; sched_getaffinity(0, sizeof m_, &m_); fprintf(stderr, "render thread may use %d cores\n", CPU_COUNT(&m_)); }
+    int clears = getenv("BENCH_CLEARS") ? atoi(getenv("BENCH_CLEARS")) : -1; img mask = {0}; if (clears >= 0) { mask = image(W, HH, VK_FORMAT_R32_SFLOAT, 0x17); c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi)); INIT(mask.i, 1, 1); OK(EndCommandBuffer(c)); OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D)); }
+    VkRenderPass rh = clears >= 0 ? pass(true, false) : 0; VkFramebuffer fH = clears >= 0 ? fb(rh, W, HH, main0.v, depth.v) : 0;
+    VkClearColorValue cz = {{0}}; VkClearDepthStencilValue dz = {1, 0}; VkImageSubresourceRange cr = {1, 0, 1, 0, 1}, dr2 = {2, 0, 1, 0, 1};
+    bool freerun = verify && getenv("BENCH_FREE"); img keepim[8]; VkFramebuffer fK[8];
+    if (freerun) { c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi)); for (int k = 0; k < 8; k++) { keepim[k] = image(W, HH, VK_FORMAT_R8G8B8A8_UNORM, 0x17); fK[k] = fb(rp, W, HH, keepim[k].v, 0); INIT(keepim[k].i, 1, 1); } OK(EndCommandBuffer(c)); si.commandBufferCount = 1; si.pCommandBuffers = &c; OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D)); }
+    int drawn = getenv("BENCH_DRAWN") ? atoi(getenv("BENCH_DRAWN")) : 0; VkFramebuffer fS = drawn ? fb(rp, W, HH, swap.v, 0) : 0; if (drawn) { c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi)); INIT(swap.i, 1, 1); OK(EndCommandBuffer(c)); OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D)); }
+    int screen = getenv("BENCH_SCREEN") ? atoi(getenv("BENCH_SCREEN")) : 0, light_n = getenv("BENCH_LIGHT") ? atoi(getenv("BENCH_LIGHT")) : 1;
     static double ft[100000]; int fn = 0; double fprev = 0;   // completion time of every frame
     double t0 = now(), warm = 0.7, start = 0; int fr = 0, counted = 0, nd = GX * GZ; VkImage tmp[FR] = {0};
     for (;; fr++) {
         double t = now() - t0; if (!start && t > warm) { start = now(); counted = 0; } if (verify ? fr == verify : start && now() - start > secs) break;
-        int s = fr % FR; c = cb[s]; OK(WaitForFences(D, 1, &fe[s], 1, ~0ull)); { double q = now(); if (start && fprev && fn < 100000) ft[fn++] = q - fprev; fprev = q; } OK(ResetFences(D, 1, &fe[s])); if (verify && fr >= FR) VHASH(s); OK(BeginCommandBuffer(c, &bi));
+        int s = fr % FR; c = cb[s]; OK(WaitForFences(D, 1, &fe[s], 1, ~0ull)); { double q = now(); if (start && fprev && fn < 100000) ft[fn++] = q - fprev; fprev = q; } OK(ResetFences(D, 1, &fe[s])); if (verify && fr >= FR && !freerun) VHASH(s); OK(BeginCommandBuffer(c, &bi));
         if (newtex) { if (tmp[s]) DestroyImage(D, tmp[s], 0); static VkDeviceMemory tm[FR]; VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = 1, .format = 37, .extent = {64, 64, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = 1, .usage = 7}; OK(CreateImage(D, &ici, 0, &tmp[s])); VkMemoryRequirements q; GetImageMemoryRequirements(D, tmp[s], &q); if (!tm[s]) { VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = q.size, .memoryTypeIndex = mt(q.memoryTypeBits, 1)}; OK(AllocateMemory(D, &a, 0, &tm[s])); } OK(BindImageMemory(D, tmp[s], tm[s], 0)); INIT(tmp[s], 1, 1); full(c); }
         if (verify) { float* fu = (float*)((char*)us.p + s * 256); fu[0] = (fr * 37 % 101) / 101.f; fu[1] = (fr * 53 % 97) / 97.f; VkBufferCopy r = {s * 256, 768, 48}; CmdCopyBuffer(c, us.b, ubo.b, 1, &r); full(c); }
         float P1[16]; memcpy(P1, P0, 64);
@@ -254,24 +279,41 @@ int main(int ac, char** av) {
         for (uint64_t k = 0; k < wn; k++) wx = crunch(wk, 1 << 18, wx);
         if (uni) { OK(ResetDescriptorPool(D, fp[s], 0)); up = 0; if (verify) { G[2] = -4 - fr % 7; P1[0] = P0[0] * (1 + fr % 5 * .05f); } UPLOAD(gub, U, 48); if (getenv("BENCH_ODD") && fr > 20 && fr % 7 == 0) { CmdUpdateBuffer(c, pub.b, 0, 64, P1); full(c); } else UPLOAD(pub, P1, 64); bindset(c, fp[s], atlas.v); }
         else CmdBindDescriptorSets(c, 0, PL, 0, 1, &set[0], 0, 0);
-        begin(c, rp, fG, 16, 16); CmdBindPipeline(c, 0, pL); CmdDraw(c, 3, 1, 0, 0); end(c);                       // lightmap, sampled by the terrain vertex shader
+        if (fr % light_n == 0) { begin(c, rp, fG, 16, 16); CmdBindPipeline(c, 0, pL); CmdDraw(c, 3, 1, 0, 0); end(c); }                       // lightmap, sampled by the terrain vertex shader
         VkDeviceSize z = 0;
+        if (clears > 0 && clears & 1) { CmdClearColorImage(c, mask.i, 1, &cz, 1, &cr); full(c); }
         begin(c, rc, fC, W, HH); CmdBindVertexBuffers(c, 0, 1, &inst.b, &z); CmdBindIndexBuffer(c, ib.b, 0, 1); CmdBindPipeline(c, 0, pT); CmdDrawIndexedIndirect(c, ind.b, 0, nd, 20); CmdBindPipeline(c, 0, pC); CmdDrawIndexedIndirect(c, ind.b, nd * 20, nd, 20); end(c);
+        if (clears >= 0) {   // depth clear, hand, depth clear
+            if (clears & 2) { CmdClearDepthStencilImage(c, depth.i, 1, &dz, 1, &dr2); full(c); }
+            begin(c, rh, fH, W, HH); CmdBindPipeline(c, 0, pC); CmdDrawIndexedIndirect(c, ind.b, (VkDeviceSize)nd * 20, 1, 20); end(c);
+            if (clears & 4) { CmdClearDepthStencilImage(c, depth.i, 1, &dz, 1, &dr2); full(c); }
+        }
         for (int p = 0; p < passes; p++) {                                                                        // entities, particles, weather, GUI: small draws, load + store
             if (uni) { if (p < copies) { if (verify) P1[5] = P0[5] * (1 + (fr + p) % 3 * .03f); UPLOAD(pub, P1, 64); } bindset(c, fp[s], atlas.v); }
             else if (p < copies) { VkBufferCopy r = {0, (VkDeviceSize)p * 4096, 4096}; CmdCopyBuffer(c, stage.b, dynv.b, 1, &r); full(c); }
             begin(c, rl, fL, W, HH); CmdBindPipeline(c, 0, pC); if (dyn) CmdBindVertexBuffers(c, 0, 1, &dvb[fr % ring].b, &z); CmdDrawIndexedIndirect(c, ind.b, (VkDeviceSize)(nd + p * 37 % (nd - 40)) * 20, 40, 20); end(c);
         }
         for (int p = 0; p < 2; p++) { begin(c, rp, fP[1 - p % 2], W, HH); if (uni) bindset(c, fp[s], p % 2 ? main1.v : main0.v); else CmdBindDescriptorSets(c, 0, PL, 0, 1, &set[1 + p % 2], 0, 0); CmdBindPipeline(c, 0, pP); CmdDraw(c, 3, 1, 0, 0); end(c); } // post chain
-        if (verify) { VkBufferImageCopy r = {.imageSubresource = {1, 0, 0, 1}, .imageExtent = {W, HH, 1}}; CmdCopyImageToBuffer(c, main0.i, 1, vr[s].b, 1, &r); full(c); }
+        if (freerun) { begin(c, rp, fK[fr % 8], W, HH); if (uni) bindset(c, fp[s], main0.v); else CmdBindDescriptorSets(c, 0, PL, 0, 1, &set[1], 0, 0); CmdBindPipeline(c, 0, pP); CmdDraw(c, 3, 1, 0, 0); end(c); }
+        else if (verify && !screen) { VkBufferImageCopy r = {.imageSubresource = {1, 0, 0, 1}, .imageExtent = {W, HH, 1}}; CmdCopyImageToBuffer(c, main0.i, 1, vr[s].b, 1, &r); full(c); }
         OK(EndCommandBuffer(c)); c = cb[FR + s]; OK(BeginCommandBuffer(c, &bi));                                    // the swapchain blit, exactly as VulkanGpuSurface does it
+        if (drawn == 2) { } else if (drawn) { begin(c, rp, fS, W, HH); if (uni) bindset(c, fp[s], main0.v); else CmdBindDescriptorSets(c, 0, PL, 0, 1, &set[1], 0, 0); CmdBindPipeline(c, 0, pP); CmdDraw(c, 3, 1, 0, 0); end(c); } else {
         VkImageMemoryBarrier2 ib2 = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, 0, 0, 0, 4096, 4096, 0, 7, ~0u, ~0u, swap.i, {1, 0, 1, 0, 1}}; VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib2}; CmdPipelineBarrier2KHR(c, &di);
-        VkImageBlit bl = {{1, 0, 0, 1}, {{0, 0, 0}, {W, HH, 1}}, {1, 0, 0, 1}, {{0, HH, 0}, {W, 0, 1}}}; CmdBlitImage(c, main0.i, 1, swap.i, 7, 1, &bl, 0);
-        ib2.srcStageMask = ib2.srcAccessMask = 4096; ib2.dstStageMask = 65536; ib2.dstAccessMask = 0; ib2.oldLayout = 7; ib2.newLayout = 1; VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, 4096, 2048, 65536, 98304}; di.memoryBarrierCount = 1; di.pMemoryBarriers = &mb; CmdPipelineBarrier2KHR(c, &di); OK(EndCommandBuffer(c));
+        VkImageBlit bl = {{1, 0, 0, 1}, {{0, 0, 0}, {W, HH, 1}}, {1, 0, 0, 1}, {{0, HH, 0}, {W, 0, 1}}}; VkImageBlit part = {{1, 0, 0, 1}, {{0, 0, 0}, {W / 3, HH / 2, 1}}, {1, 0, 0, 1}, {{W / 2, 40, 0}, {W, HH - 9, 1}}}; int odd = fr >= 15 && fr % 5 == 0;
+        VkMemoryBarrier2 tb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, 4096, 0x18000, 4096, 0x18000}; VkDependencyInfo td = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &tb};
+        if (screen == 2 && odd) { CmdBlitImage(c, main0.i, 1, swap.i, 7, 1, &part, 0); CmdPipelineBarrier2KHR(c, &td); }
+        CmdBlitImage(c, main0.i, 1, swap.i, 7, 1, &bl, 0);
+        if (screen == 3 && odd) { CmdPipelineBarrier2KHR(c, &td); CmdBlitImage(c, main0.i, 1, swap.i, 7, 1, &part, 0); }
+        ib2.srcStageMask = ib2.srcAccessMask = 4096; ib2.dstStageMask = 65536; ib2.dstAccessMask = 0; ib2.oldLayout = 7; ib2.newLayout = 1; VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, 0, 4096, 2048, 65536, 98304}; di.memoryBarrierCount = 1; di.pMemoryBarriers = &mb; CmdPipelineBarrier2KHR(c, &di); }
+        if (verify && screen && !freerun) { full(c); VkBufferImageCopy r = {.imageSubresource = {1, 0, 0, 1}, .imageExtent = {W, HH, 1}}; CmdCopyImageToBuffer(c, swap.i, 1, vr[s].b, 1, &r); full(c); }
+        OK(EndCommandBuffer(c));
         VkCommandBufferSubmitInfo two[2] = {{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb[s]}, {VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = c}}; VkSubmitInfo2 s2 = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .commandBufferInfoCount = 2, .pCommandBufferInfos = two}; OK(QueueSubmit2KHR(Q, 1, &s2, fe[s])); counted++;
+        if (freerun && fr % 8 == 7) {
+            OK(DeviceWaitIdle(D)); for (int k = 0; k < 8; k++) { c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi)); VkBufferImageCopy r = {.imageSubresource = {1, 0, 0, 1}, .imageExtent = {W, HH, 1}}; CmdCopyImageToBuffer(c, keepim[k].i, 1, vr[0].b, 1, &r); full(c); OK(EndCommandBuffer(c)); si.commandBufferCount = 1; si.pCommandBuffers = &c; OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D)); VHASH(0); }
+        }
     }
     OK(DeviceWaitIdle(D)); double el = now() - start; si.commandBufferCount = 1; si.pCommandBuffers = &c;
-    if (verify) { for (int i = 0; i < FR; i++) VHASH((fr + i) % FR); printf("verify %d frames: %016llx\n", verify, (unsigned long long)vh); if (rawf) fclose(rawf); fflush(stdout); _Exit(0); }
+    if (verify) { for (int i = 0; i < FR && !freerun; i++) VHASH((fr + i) % FR); printf("verify %d frames: %016llx\n", verify, (unsigned long long)vh); if (rawf) fclose(rawf); fflush(stdout); _Exit(0); }
     c = cb[FR * 2]; OK(BeginCommandBuffer(c, &bi)); VkBufferImageCopy rc2 = {.imageSubresource = {1, 0, 0, 1}, .imageExtent = {W, HH, 1}}; CmdCopyImageToBuffer(c, main0.i, 1, rb.b, 1, &rc2); full(c); OK(EndCommandBuffer(c)); OK(QueueSubmit(Q, 1, &si, 0)); OK(DeviceWaitIdle(D));
     uint64_t h = 0xcbf29ce484222325ull; uint8_t* px = rb.p; for (int i = 0; i < W * HH * 4; i++) h = (h ^ px[i]) * 0x100000001b3ull;
     const char* out = getenv("BENCH_PPM"); if (out) { FILE* o = fopen(out, "wb"); fprintf(o, "P6\n%d %d\n255\n", W, HH); for (int i = 0; i < W * HH; i++) fwrite(px + i * 4, 1, 3, o); fclose(o); }

@@ -16,6 +16,13 @@ Install the APK from the [latest release](https://github.com/rcdri/duchampvk/rel
 - Raises the render thread's priority and keeps it on the big cores (`boost()`). While terrain loads, chunk builders fill every core; the render thread then queues for a core or gets stuck on an A510. Children are reset to normal priority and all cores.
 - Buffer copies that share no bytes do not wait for each other (`before_copy()`): 100 uploads of 32 KB per frame cost 2.7 ms less; no clear change at the game's usual 17.
 - Shades the blur behind menus in blocks of 2x2 pixels (`VK_KHR_fragment_shading_rate`, only `post/box_blur`): its six passes take 3.5 instead of 10.6 ms (`driver/bench/blur.c`). Not exact: 0.9/255 average difference, 42 dB PSNR.
+- Overlaps frames: the geometry of the next frame starts while the pixels of this one are still being drawn. In the test frame at 542 MHz: 14.4 instead of 19.2 ms (22.0 with ARM's driver alone). It needs three things:
+  - Uploads into buffers that no fragment shader can read (the usage flags and descriptor layouts say which) do not wait for pixels.
+  - The finished picture is drawn to the screen instead of copied. ARM's driver treats all transfers alike, so a barrier in front of a copy also holds back the uploads of the next frame. Leaving that barrier out gives wrong pictures (`BENCH_SCREEN=1` shows it).
+  - The clear of the water mask, which waits for the previous frame's pixels, is skipped while the mask still holds that value.
+- Full-screen depth clears (two per frame, more in menus, about 1.5 ms each in the test) are merged into the next render pass or dropped. `driver/bench/clears.c` compares random command sequences with ARM's driver.
+- Works with Iris: it puts a barrier with exact stages in front of every step, on top of the game's own. Those are tracked as well instead of being passed on. Test frame with such barriers (`BENCH_IRIS=1`): 13.0 ms, 20.7 with 1.5.4, 27.2 with ARM's driver alone.
+- Saves shaders between starts for Iris too, which brings an empty pipeline cache and never stores it.
 - Lets only the final copy wait for a swapchain image (the game makes all GPU work wait).
 - Keeps a pipeline cache on disk (the game does not).
 
@@ -46,7 +53,7 @@ Tuned for a power-saving thermal profile: GPU at most 582 MHz, CPU 1.7-1.9 GHz, 
 - `driver/out/pulltest in.spv out.spv` runs the shader rewrite alone; check the result with `spirv-val`.
 
 ## Switches (root; reset on reboot)
-`setprop debug.duchampvk.sync full` turns barrier narrowing off (try this first if something renders wrong), `debug.duchampvk.prio 0` (or `nice`: priority only), `debug.duchampvk.copies 0`, `debug.duchampvk.blur 0` (try this if the background of menus looks wrong), `debug.duchampvk.rgss 0` (try this if textures look wrong with RGSS), `debug.duchampvk.rename 0` (try this if camera or menus jitter), `debug.duchampvk.pull texel` (try this if terrain looks wrong), `debug.duchampvk.cache 0`, `debug.duchampvk.stats 1`. Output: `logcat -s duchampvk`.
+`setprop debug.duchampvk.sync full` turns barrier narrowing off (try this first if something renders wrong), `debug.duchampvk.prio 0` (or `nice`: priority only), `debug.duchampvk.copies 0`, `debug.duchampvk.overlap 0` and `debug.duchampvk.clears 0` (try these if the picture flickers), `debug.duchampvk.blur 0` (try this if the background of menus looks wrong), `debug.duchampvk.rgss 0` (try this if textures look wrong with RGSS), `debug.duchampvk.rename 0` (try this if camera or menus jitter), `debug.duchampvk.pull texel` (try this if terrain looks wrong), `debug.duchampvk.cache 0`, `debug.duchampvk.stats 1`. Output: `logcat -s duchampvk`.
 
 ## Tried and rejected (measured 2026-12-25)
 - Mesa PanVK 26.3.1: 3.6x slower than ARM's driver on the first benchmark.

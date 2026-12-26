@@ -10,6 +10,8 @@
 //   6. RGSS texture filtering without the samples that are multiplied by zero (rgss.h).
 //   7. Barrier narrowing. The game emits ALL_COMMANDS->ALL_COMMANDS after every pass and copy, which
 //      stops a tile-based GPU overlapping vertex work of one pass with fragment work of another.
+//   8. Full-screen clears that cost nothing: merged into the next render pass, or dropped when they change nothing.
+//   9. Overlapping frames: uploads for the next frame, and so its geometry, do not wait for the pixels of this one.
 //
 // Settings: env DUCHAMPVK_<NAME>, else Android property debug.duchampvk.<name>.
 //   backend = vendor | panvk | /path/to/driver.so      sync = narrow | full
@@ -18,6 +20,8 @@
 //   copies  = 1 | 0          (buffer copies that do not overlap do not wait for each other)
 //   prio    = 1 | nice | 0   (render thread: higher priority than the chunk builders and kept on the big cores; nice: priority only)
 //   blur    = 1 | 0          (menu background blur: shade blocks of 2x2 pixels)
+//   clears  = 1 | 0          (merge full-screen clears into the next render pass, or drop them if they change nothing)
+//   overlap = 1 | 0          (the next frame's geometry may start while this frame's pixels are still being drawn)
 //   vstore  = 1 | 0          (report vertexPipelineStoresAndAtomics, which Iris requires; see fake_vstore)
 //   rgss    = 1 | 0          (skip zero-weight samples in RGSS filtering, see rgss.h)
 //   pull    = ssbo | texel   (how terrain vertices are fetched, see pull.h)
@@ -47,6 +51,8 @@
 #include <unistd.h>
 #include "pull.h"
 #include "rgss.h"
+#include "screen_vert.h"
+#include "screen_frag.h"
 
 #define LOG(...) do { __android_log_print(ANDROID_LOG_INFO, "duchampvk", __VA_ARGS__); \
                       if (g_stderr) { fprintf(stderr, "duchampvk: " __VA_ARGS__); fputc('\n', stderr); } } while (0)
@@ -86,7 +92,7 @@ static bool setting_is(const char* name, const char* value, bool dflt) {
     return setting(name, v) ? !strcmp(v, value) : dflt;
 }
 
-static struct { bool narrow, cache, stats, broken, pull, rename, rgss, copies, prio, pin, vstore, blur; } cfg;   // broken: test-only, drops a needed dependency
+static struct { bool narrow, cache, stats, broken, pull, rename, rgss, copies, prio, pin, vstore, blur, clears, overlap, overlap_all; } cfg;   // broken: test-only, drops a needed dependency
 
 // ---------------------------------------------------------------- real driver
 static struct hwvulkan_device* real_dev;
@@ -99,7 +105,7 @@ static bool fake_divisor;   // the driver has no divisor extension, so we provid
     X(GetPhysicalDeviceProperties2) X(CreateDevice) X(DestroyInstance)
 #define DEVICE_FNS(X) X(DestroyDevice) X(CreateGraphicsPipelines) X(CreatePipelineCache) X(DestroyPipelineCache) \
     X(GetPipelineCacheData) X(AllocateCommandBuffers) X(BeginCommandBuffer) X(EndCommandBuffer) \
-    X(CreateDescriptorSetLayout) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateImageView) X(DestroyImageView) \
+    X(CreateDescriptorSetLayout) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateRenderPass) X(CreateRenderPass2) X(DestroyRenderPass) X(CreateImageView) X(DestroyImageView) \
     X(CreateImage) X(DestroyImage) X(CmdPipelineBarrier) X(CmdPipelineBarrier2) X(CmdBeginRenderPass2) \
     X(CmdEndRenderPass2) X(CmdBeginRenderPass) X(CmdEndRenderPass) X(CmdBeginRendering) X(CmdEndRendering) \
     X(CmdCopyBuffer) X(CmdCopyImage) X(CmdBlitImage) X(CmdCopyBufferToImage) X(CmdCopyImageToBuffer) \
@@ -109,6 +115,7 @@ static bool fake_divisor;   // the driver has no divisor extension, so we provid
     X(AllocateDescriptorSets) X(UpdateDescriptorSets) X(CreateBuffer) X(CreateBufferView) X(DestroyBufferView) X(GetDeviceBufferMemoryRequirements) X(DestroySemaphore) X(DestroyBuffer) X(MapMemory) X(UnmapMemory) \
     X(FreeMemory) X(BindBufferMemory) X(BindBufferMemory2) X(AllocateMemory) X(GetBufferMemoryRequirements) X(CreateDescriptorUpdateTemplate) X(CreateSemaphore) X(GetSemaphoreCounterValue) X(WaitSemaphores) X(WaitForFences) \
     X(CmdCopyQueryPoolResults) X(CmdSetEvent2) X(CmdWaitEvents2) X(CmdResetEvent2) \
+    X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdDraw) X(CmdSetViewport) X(CmdSetScissor) X(FreeDescriptorSets) X(DestroyPipeline) X(DestroyDescriptorPool) \
     X(CmdCopyBuffer2) X(CmdCopyImage2) X(CmdBlitImage2) X(CmdCopyBufferToImage2) X(CmdCopyImageToBuffer2) X(CmdResolveImage2)
 #define DECL(n) static PFN_vk##n r_##n;
 INSTANCE_FNS(DECL) DEVICE_FNS(DECL)
@@ -169,7 +176,7 @@ static inline uint64_t map_hot(map_t* m, hot_t* cache, uint64_t k) {
 #define MAP {.m = PTHREAD_MUTEX_INITIALIZER}
 static map_t m_cmd = MAP, m_view = MAP, m_image = MAP, m_fb = MAP, m_module = MAP, m_dsl = MAP, m_layout = MAP, m_set = MAP, m_bview = MAP, m_acquire = MAP,
              m_map = MAP, m_bind = MAP;
-enum { IMG_KNOWN = 1, IMG_SMALL = 2, IMG_SWAP = 4 };
+enum { IMG_KNOWN = 1, IMG_SMALL = 2, IMG_SWAP = 4, IMG_SOURCE = 8 };   // SOURCE: can be drawn to the screen, size in v[1]
 
 // ---------------------------------------------------------------- barrier narrowing
 // Work already recorded, by what it may have touched:
@@ -191,14 +198,17 @@ typedef struct {
     uint8_t seen;            // work since the application's last full barrier
     uint8_t pend[D_COUNT];   // work the application asked to order before later work of class D
     uint8_t rp_kind;         // W_ATT or W_SMALL for the open render pass
+    bool in_pass;
     // Buffer ranges touched by copies since the last barrier between transfers. xany: some transfer is not in the list.
     bool xany; uint16_t nr;
     struct { uint64_t buf, lo, hi; bool write; } r[128];
+    VkImage scr; bool drew, had_pass;   // see "screen": the swapchain image that is set up for drawing
+    uint64_t first, last; bool sent;   // see "depth clears": when this buffer dealt with depth images, and whether it was submitted
 } cb_t;
 
 // Set when something appears that this model does not cover (storage writes, compute): every barrier is full from then on.
 static atomic_bool g_strict;
-static struct { atomic_uint in, out, passes, copies, pipelines, renamed; atomic_ullong bytes, gpu_ns, alloc_ns; } st;
+static struct { atomic_uint in, out, passes, copies, pipelines, renamed, cl_free, cl_done, pixwaits; atomic_ullong bytes, gpu_ns, alloc_ns; } st;
 
 static void go_strict(const char* why) {
     if (!atomic_exchange(&g_strict, true)) LOG("sync: %s in use, keeping full barriers", why);
@@ -232,18 +242,41 @@ static void before_pass(VkCommandBuffer c, cb_t* s) {
     emit(c, n, b);
     s->pend[D_GEOM] = s->pend[D_FRAG] = 0;
 }
-static void xfer_barrier(VkCommandBuffer c, cb_t* s) {
-    uint8_t p = s->pend[D_XFER];
+static void xfer_barrier(VkCommandBuffer c, cb_t* s, uint8_t which) {
+    uint8_t p = s->pend[D_XFER] & which;
     if (!p) return;
-    VkMemoryBarrier2 b = MB(src_stages(p), ST_XFER); emit(c, 1, &b); s->pend[D_XFER] = 0;
+    if (cfg.stats && p & (W_ATT | W_SMALL)) atomic_fetch_add_explicit(&st.pixwaits, 1, memory_order_relaxed);
+    VkMemoryBarrier2 b = MB(src_stages(p), ST_XFER); emit(c, 1, &b); s->pend[D_XFER] &= ~p;
     if (p & (W_XFER | W_OTHER)) { s->nr = 0; s->xany = false; }   // everything in the list is ordered before what follows
 }
 static void before_xfer(VkCommandBuffer c, cb_t* s) {
     if (cfg.stats) atomic_fetch_add_explicit(&st.copies, 1, memory_order_relaxed);
     if (!s) return;
     if (cfg.broken) s->pend[D_XFER] = 0;
-    xfer_barrier(c, s);
+    xfer_barrier(c, s, 0xff);
     s->seen |= W_XFER; s->xany = true;
+}
+// Overlapping frames. A tile-based GPU can work on the geometry of the next frame while it still draws the pixels of this one.
+// The game's full barriers prevent that: the uploads at the start of a frame wait for all earlier pixels, and the geometry waits
+// for the uploads. But most uploads go to buffers that no fragment shader can read. Vulkan makes the application say so, in the
+// usage of the buffer and in the stages of every descriptor binding. Those uploads only wait for earlier geometry and copies.
+// Pixels before transfers are therefore not ordered at the end of a command buffer. Every command buffer starts with that debt
+// instead, and the first transfer that needs it pays. This does not depend on the order in which buffers are recorded.
+//
+// This only works because the finished picture is drawn to the screen instead of copied, see "screen". A barrier between pixels
+// and transfers in front of a copy would hold back the uploads behind it as well, for every kind of transfer stage.
+#define W_PIXELS (W_ATT | W_SMALL)
+enum { BUF_GEOM = 1, BUF_TEXEL = 2 };   // no fragment shader can read it; the same unless some layout shows texel buffers to them
+static map_t m_buf = MAP;
+static atomic_bool g_frag_texel;
+static void buf_track(VkBuffer b, const VkBufferCreateInfo* i) {   // i: what the application asked for
+    const VkBufferUsageFlags geom = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (!cfg.overlap || i->pNext || i->flags || i->usage & ~(geom | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT)) return;
+    map_put(&m_buf, (uint64_t)b, i->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT ? BUF_TEXEL : BUF_GEOM);
+}
+static bool frag_reads(VkBuffer b) {
+    uint64_t k = map_get(&m_buf, (uint64_t)b);
+    return !(k == BUF_GEOM || (k == BUF_TEXEL && !atomic_load_explicit(&g_frag_texel, memory_order_relaxed)));
 }
 static bool overlaps(const cb_t* s, uint64_t buf, uint64_t lo, uint64_t hi, bool write) {
     for (int k = s->nr - 1; k >= 0; k--) if (s->r[k].buf == buf && lo < s->r[k].hi && s->r[k].lo < hi && (write || s->r[k].write)) return true;
@@ -265,10 +298,12 @@ static void before_copy(VkCommandBuffer c, cb_t* s, VkBuffer src, VkBuffer dst, 
     if (!s) return;
     if (cfg.broken) s->pend[D_XFER] = 0;
     if (s->pend[D_XFER]) {
-        bool wait = !cfg.copies || s->pend[D_XFER] != W_XFER || s->xany;
+        uint8_t must = s->pend[D_XFER] & ~W_XFER;
+        if (cfg.overlap && must & W_PIXELS && !frag_reads(dst)) must &= ~W_PIXELS;   // stays owed to the next transfer that needs it
+        bool wait = !cfg.copies || must || s->xany;
         for (uint32_t k = 0; k < n && !wait; k++)
             wait = overlaps(s, (uint64_t)src, r[k].srcOffset, r[k].srcOffset + r[k].size, false) || overlaps(s, (uint64_t)dst, r[k].dstOffset, r[k].dstOffset + r[k].size, true);
-        if (wait) xfer_barrier(c, s);   // otherwise the barrier stays owed to the next transfer that needs it
+        if (wait) xfer_barrier(c, s, must | W_XFER);   // otherwise the barrier stays owed to the next transfer that needs it
     }
     for (uint32_t k = 0; k < n; k++) {
         touch(s, (uint64_t)src, r[k].srcOffset, r[k].srcOffset + r[k].size, false);
@@ -288,35 +323,379 @@ static void flush(VkCommandBuffer c, cb_t* s) {
     if (all & (W_XFER | W_OTHER)) { s->nr = 0; s->xany = false; }
     memset(s->pend, 0, sizeof s->pend);
 }
+static void flush_end(VkCommandBuffer c, cb_t* s) {   // the end of a command buffer: pixels before transfers stay owed, see above
+    if (!s) return;
+    if (!cfg.overlap || atomic_load_explicit(&g_strict, memory_order_relaxed)) { flush(c, s); return; }
+    VkMemoryBarrier2 b[3]; uint32_t n = 0;
+    uint8_t g = s->pend[D_GEOM] & (W_XFER | W_SMALL | W_OTHER), f = s->pend[D_FRAG], x = s->pend[D_XFER] & ~W_PIXELS;
+    if (g) b[n++] = MB(src_stages(g), ST_GEOM);
+    if (f) b[n++] = MB(src_stages(f), ST_FRAG);
+    if (x) b[n++] = MB(src_stages(x), ST_XFER | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+    emit(c, n, b);
+    memset(s->pend, 0, sizeof s->pend);
+}
 static void unmodelled(VkCommandBuffer c, cb_t* s) { if (s) { flush(c, s); s->seen |= W_OTHER; } }
 
+// ---------------------------------------------------------------- screen
+// The game copies the finished picture to the swapchain image with vkCmdBlitImage, upside down. The same is done here by drawing
+// one triangle that fetches every texel, which is fragment work like everything else in a frame. The result is the same to the
+// bit. Anything unexpected (another size, format or use) turns this off and the copy goes through as it is.
+typedef struct { uint32_t w, h; VkImageView view; VkFramebuffer fb; } scr_t;
+typedef struct { VkImageView view; VkDescriptorSet set; } src_t;
+static map_t m_scr = MAP, m_src = MAP;
+static struct { pthread_mutex_t m; VkDevice dev; bool ready; atomic_bool off, used; VkRenderPass rp; VkDescriptorSetLayout dl; VkPipelineLayout pl; VkPipeline p; VkDescriptorPool pool; } sc = {.m = PTHREAD_MUTEX_INITIALIZER};
+#define SCREEN_FORMAT VK_FORMAT_R8G8B8A8_UNORM
+
+static void screen_off(const char* why) { if (cfg.overlap && !atomic_exchange(&sc.off, true)) LOG("screen: %s, copying the picture from now on", why); }
+static bool screen_view(VkImage i, VkImageView* v) {
+    VkImageViewCreateInfo w = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = SCREEN_FORMAT, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    return r_CreateImageView(sc.dev, &w, NULL, v) == VK_SUCCESS;
+}
+static bool screen_setup(void) {
+    if (sc.ready) return true;
+    VkAttachmentDescription ad = {0, SCREEN_FORMAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference ar = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}; VkSubpassDescription sd = {.colorAttachmentCount = 1, .pColorAttachments = &ar}; VkRenderPassCreateInfo rc = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ad, .subpassCount = 1, .pSubpasses = &sd};
+    VkDescriptorSetLayoutBinding lb = {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL}; VkDescriptorSetLayoutCreateInfo lc = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 1, .pBindings = &lb};
+    VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16}; VkDescriptorPoolCreateInfo pc_ = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, .maxSets = 16, .poolSizeCount = 1, .pPoolSizes = &ps};
+    if (r_CreateRenderPass(sc.dev, &rc, NULL, &sc.rp) || r_CreateDescriptorSetLayout(sc.dev, &lc, NULL, &sc.dl) || r_CreateDescriptorPool(sc.dev, &pc_, NULL, &sc.pool)) return false;
+    VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4}; VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &sc.dl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    if (r_CreatePipelineLayout(sc.dev, &li, NULL, &sc.pl)) return false;
+    VkShaderModuleCreateInfo mi[2] = {{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof screen_vert, .pCode = screen_vert}, {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sizeof screen_frag, .pCode = screen_frag}}; VkShaderModule m[2] = {0};
+    VkResult r = r_CreateShaderModule(sc.dev, &mi[0], NULL, &m[0]); if (!r) r = r_CreateShaderModule(sc.dev, &mi[1], NULL, &m[1]);
+    VkPipelineShaderStageCreateInfo st_[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = m[0], .pName = "main"}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = m[1], .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO}; VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vs = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1}; VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1}; VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = 15}; VkPipelineColorBlendStateCreateInfo bs = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &ba}; VkDynamicState dy[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dy};
+    VkGraphicsPipelineCreateInfo gc = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st_, .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vs, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &bs, .pDynamicState = &ds, .layout = sc.pl, .renderPass = sc.rp};
+    if (!r) r = r_CreateGraphicsPipelines(sc.dev, VK_NULL_HANDLE, 1, &gc, NULL, &sc.p);
+    for (int k = 0; k < 2; k++) if (m[k]) r_DestroyShaderModule(sc.dev, m[k], NULL);
+    return sc.ready = r == VK_SUCCESS;
+}
+static bool screen_target(scr_t* t, VkImage i) {
+    if (t->fb) return true;
+    if (!t->view && !screen_view(i, &t->view)) return false;
+    VkFramebufferCreateInfo fc = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = sc.rp, .attachmentCount = 1, .pAttachments = &t->view, .width = t->w, .height = t->h, .layers = 1};
+    return r_CreateFramebuffer(sc.dev, &fc, NULL, &t->fb) == VK_SUCCESS;
+}
+static src_t* screen_source(VkImage i) {
+    src_t* x = (src_t*)map_get(&m_src, (uint64_t)i);
+    if (x || !(x = calloc(1, sizeof *x))) return x;
+    VkDescriptorSetAllocateInfo da = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = sc.pool, .descriptorSetCount = 1, .pSetLayouts = &sc.dl};
+    if (!screen_view(i, &x->view) || r_AllocateDescriptorSets(sc.dev, &da, &x->set) || !map_put(&m_src, (uint64_t)i, (uint64_t)x)) { if (x->view) r_DestroyImageView(sc.dev, x->view, NULL); if (x->set) r_FreeDescriptorSets(sc.dev, sc.pool, 1, &x->set); free(x); return NULL; }
+    VkDescriptorImageInfo ii = {VK_NULL_HANDLE, x->view, VK_IMAGE_LAYOUT_GENERAL}; VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = x->set, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .pImageInfo = &ii};
+    r_UpdateDescriptorSets(sc.dev, 1, &w, 0, NULL);
+    return x;
+}
+static void screen_image(VkImage i, const VkImageCreateInfo* ci) {   // a swapchain image that got our extra usage
+    scr_t* t = calloc(1, sizeof *t); if (!t) return;
+    t->w = ci->extent.width; t->h = ci->extent.height;
+    if (!map_put(&m_scr, (uint64_t)i, (uint64_t)t)) free(t);
+}
+static void screen_image_gone(VkImage i) {
+    if (!cfg.overlap) return;
+    pthread_mutex_lock(&sc.m);
+    scr_t* t = (scr_t*)map_del(&m_scr, (uint64_t)i); src_t* x = (src_t*)map_del(&m_src, (uint64_t)i);
+    if (t) { if (t->fb) r_DestroyFramebuffer(sc.dev, t->fb, NULL); if (t->view) r_DestroyImageView(sc.dev, t->view, NULL); free(t); }
+    if (x) { r_FreeDescriptorSets(sc.dev, sc.pool, 1, &x->set); r_DestroyImageView(sc.dev, x->view, NULL); free(x); }
+    pthread_mutex_unlock(&sc.m);
+}
+static void screen_device(VkDevice d, bool gone) {
+    pthread_mutex_lock(&sc.m);
+    if (!gone) { if (sc.dev) screen_off("a second device"); else sc.dev = d; }
+    else if (d == sc.dev) {   // images, and with them views and sets, are gone already
+        if (sc.p) r_DestroyPipeline(d, sc.p, NULL);
+        if (sc.pl) r_DestroyPipelineLayout(d, sc.pl, NULL);
+        if (sc.pool) r_DestroyDescriptorPool(d, sc.pool, NULL);
+        if (sc.dl) r_DestroyDescriptorSetLayout(d, sc.dl, NULL);
+        if (sc.rp) r_DestroyRenderPass(d, sc.rp, NULL);
+        sc.dev = VK_NULL_HANDLE; sc.ready = false; sc.p = VK_NULL_HANDLE; sc.pl = VK_NULL_HANDLE; sc.pool = VK_NULL_HANDLE; sc.dl = VK_NULL_HANDLE; sc.rp = VK_NULL_HANDLE;
+    }
+    pthread_mutex_unlock(&sc.m);
+}
+static void screen_emit(VkCommandBuffer c, VkImage i, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da, VkImageLayout from, VkImageLayout to, const VkMemoryBarrier2* m) {
+    VkImageMemoryBarrier2 ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, NULL, ss, sa, ds, da, from, to, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, i, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    VkDependencyInfo d = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = m ? 1 : 0, .pMemoryBarriers = m, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &ib};
+    r_CmdPipelineBarrier2(c, &d);
+}
+#define COL VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+#define COL_RW (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+// Something other than the expected copy happens to the image: give it the layout the application thinks it has.
+static void screen_undo(VkCommandBuffer c, cb_t* s) {
+    screen_emit(c, s->scr, COL, COL_RW, ST_XFER, ACC_RW, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, NULL);
+    s->scr = VK_NULL_HANDLE; screen_off("not the expected copy");
+}
+static void screen_touch(VkCommandBuffer c, cb_t* s, VkImage i) { if (s && s->scr && s->scr == i) screen_undo(c, s); }
+// The two layout changes around the copy. d has one image barrier, for a swapchain image, that comes from nothing or a transfer.
+static bool screen_barrier(VkCommandBuffer c, cb_t* s, const VkDependencyInfo* d) {
+    const VkImageMemoryBarrier2* b = d->pImageMemoryBarriers;
+    if (!cfg.overlap) return false;
+    if (s->scr == b->image && s->drew && b->oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        // Presenting waits for a semaphore that is signalled after the fragment stages, see h_QueueSubmit2. What the application
+        // orders here is the copy: it wrote the image, that is this barrier, and read the picture, which later passes overwrite.
+        VkMemoryBarrier2 m = MB(ST_FRAG, ST_FRAG);
+        screen_emit(c, b->image, COL, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, ST_FRAG, b->newLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR ? 0 : ACC_RW, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, b->newLayout, &m);
+        for (int k = 0; k < D_COUNT; k++) s->pend[k] |= s->seen & W_XFER;   // copies before it in this command buffer
+        s->pend[D_XFER] |= W_ATT; s->scr = VK_NULL_HANDLE;
+        return true;
+    }
+    if (s->scr == b->image) { screen_undo(c, s); return false; }
+    if (s->scr || s->had_pass || d->memoryBarrierCount || b->oldLayout != VK_IMAGE_LAYOUT_UNDEFINED || b->newLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+        || b->srcQueueFamilyIndex != b->dstQueueFamilyIndex || atomic_load_explicit(&sc.off, memory_order_relaxed) || atomic_load_explicit(&g_strict, memory_order_relaxed)) return false;
+    pthread_mutex_lock(&sc.m);
+    scr_t* t = (scr_t*)map_get(&m_scr, (uint64_t)b->image); bool ok = t && screen_setup() && screen_target(t, b->image);
+    pthread_mutex_unlock(&sc.m);
+    if (!ok) { screen_off("cannot draw to it"); return false; }
+    // The wait for the swapchain image happens at the colour output stage then, so the first transition starts from there.
+    screen_emit(c, b->image, COL, 0, COL, COL_RW, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, NULL);
+    s->scr = b->image; atomic_store(&sc.used, true);
+    return true;
+}
+enum { CL_READ, CL_WRITE, CL_GONE };   // what a command does with an image; GONE: its old contents do not matter
+static void cl_touch(VkCommandBuffer c, cb_t* s, VkImage i, int how);
+static bool screen_draw(VkCommandBuffer c, cb_t* s, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r) {
+    if (!s || !s->scr || s->scr != b) return false;
+    uint64_t v[3] = {0}; scr_t* t = (scr_t*)map_get(&m_scr, (uint64_t)b); map_get3(&m_image, (uint64_t)a, v);
+    const VkImageSubresourceLayers* l = &r->srcSubresource; const VkOffset3D *p = r->srcOffsets, *q = r->dstOffsets;
+    bool ok = !s->drew && t && n == 1 && al == VK_IMAGE_LAYOUT_GENERAL && bl == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && (v[0] & IMG_SOURCE) && v[1] == ((uint64_t)t->w << 32 | t->h)
+        && l->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT && !l->mipLevel && !l->baseArrayLayer && l->layerCount == 1 && !memcmp(l, &r->dstSubresource, sizeof *l)
+        && !p[0].x && !p[0].y && !p[0].z && p[1].x == (int)t->w && p[1].y == (int)t->h && p[1].z == 1 && !q[0].x && q[1].x == (int)t->w && !q[0].z && q[1].z == 1
+        && ((!q[0].y && q[1].y == (int)t->h) || (q[0].y == (int)t->h && !q[1].y));
+    pthread_mutex_lock(&sc.m);
+    src_t* x = ok ? screen_source(a) : NULL;
+    pthread_mutex_unlock(&sc.m);
+    if (!x) { screen_undo(c, s); return false; }
+    cl_touch(c, s, a, CL_READ);
+    before_pass(c, s);
+    int32_t flip = q[0].y ? (int32_t)t->h : 0; VkRect2D area = {{0, 0}, {t->w, t->h}}; VkViewport vp = {0, 0, t->w, t->h, 0, 1};
+    VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = sc.rp, .framebuffer = t->fb, .renderArea = area};
+    r_CmdBeginRenderPass(c, &rb, VK_SUBPASS_CONTENTS_INLINE); r_CmdBindPipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.p); r_CmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.pl, 0, 1, &x->set, 0, NULL);
+    r_CmdSetViewport(c, 0, 1, &vp); r_CmdSetScissor(c, 0, 1, &area); r_CmdPushConstants(c, sc.pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &flip); r_CmdDraw(c, 3, 1, 0, 0); r_CmdEndRenderPass(c);
+    s->drew = true;
+    static atomic_bool said; if (!atomic_exchange(&said, true)) LOG("screen: the finished picture is drawn, frames overlap");
+    return true;
+}
+
+// ---------------------------------------------------------------- full-screen clears
+// The game clears the whole depth image with a command of its own before it draws the hand, again before the GUI (which has no
+// depth attachment at all) and once more in menus. Each one costs the GPU about 1.5 ms. A render pass can clear for nothing
+// when it starts, and the world pass of the next frame does. So a clear is only noted down ("owed") and then:
+//   - dropped, when another clear or a render pass that does not load the old content comes next,
+//   - merged into the next render pass that loads the whole image, by starting a twin of that pass with loadOp CLEAR,
+//   - carried out right before anything else that could see the image: copies, partial passes, layout changes, shaders.
+// The mask that keeps water out of boats is cleared every frame although nothing was drawn into it since the last time. The
+// terrain shader of the frame before reads it, so that clear would also make everything wait for the pixels of that frame. A
+// clear to the value an image is known to hold is skipped.
+// Both notes outlive command buffers, so those have to be submitted in the order they were recorded. The game does that.
+// submit_order() checks it and turns this off for good if it is ever not the case.
+typedef struct att { uint64_t img; uint32_t w, h; VkImageAspectFlags aspect; bool owed, known, used; VkImageLayout layout; VkClearValue val; atomic_bool sampled; struct att* next; } att_t;   // val: owed, or known to be there
+typedef struct { uint32_t n, w, h; att_t* a[8]; } attfb_t;                                    // NULL: not tracked
+typedef struct { uint32_t n, over, nl; uint8_t load[2]; VkRenderPass twin[4]; } rp_t;         // over: bits of attachments that do not load; twin[bits of load[]]: those are cleared
+static map_t m_att = MAP, m_attview = MAP, m_attfb = MAP, m_rp = MAP;
+static struct { pthread_mutex_t m; att_t *owed[8], *unused; uint32_t n; uint64_t clock, submitted; atomic_bool off; } cl = {.m = PTHREAD_MUTEX_INITIALIZER};
+static void clears_off(const char* why) { if (cfg.clears && !atomic_exchange(&cl.off, true)) LOG("clears: %s, leaving them alone from now on", why); }
+static bool depth_only(VkFormat f) { return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D16_UNORM || f == VK_FORMAT_X8_D24_UNORM_PACK32; }
+static VkImageAspectFlags cl_aspect(VkFormat f) { return depth_only(f) ? VK_IMAGE_ASPECT_DEPTH_BIT : f >= VK_FORMAT_D16_UNORM && f <= VK_FORMAT_D32_SFLOAT_S8_UINT ? 0 : VK_IMAGE_ASPECT_COLOR_BIT; }   // 0: has stencil, not handled
+static void cl_saved(void) { if (cfg.stats) atomic_fetch_add_explicit(&st.cl_free, 1, memory_order_relaxed); }
+static void cl_stamp(cb_t* s, att_t* a) { if (a) a->used = true;  s->last = ++cl.clock; if (!s->first) s->first = s->last; }
+static void cl_forget(att_t* a) {
+    if (!a->owed) return;
+    a->owed = false;
+    for (uint32_t k = 0; k < cl.n; k++) if (cl.owed[k] == a) { cl.owed[k] = cl.owed[--cl.n]; break; }
+}
+static void cl_run(VkCommandBuffer c, cb_t* s, att_t* a) {   // outside render passes only
+    VkImageSubresourceRange r = {a->aspect, 0, 1, 0, 1}; VkMemoryBarrier2 all = MB(ST_ALL, ST_ALL);
+    bool strict = !s || atomic_load_explicit(&g_strict, memory_order_relaxed);
+    if (strict) emit(c, 1, &all); else before_xfer(c, s);
+    if (a->aspect == VK_IMAGE_ASPECT_DEPTH_BIT) r_CmdClearDepthStencilImage(c, (VkImage)a->img, a->layout, &a->val.depthStencil, 1, &r); else r_CmdClearColorImage(c, (VkImage)a->img, a->layout, &a->val.color, 1, &r);
+    if (strict) emit(c, 1, &all); else for (int i = 0; i < D_COUNT; i++) s->pend[i] |= W_XFER;   // the application's own barrier is already behind us
+    cl_forget(a); a->known = true;
+    if (cfg.stats) atomic_fetch_add_explicit(&st.cl_done, 1, memory_order_relaxed);
+}
+static void cl_run_all(VkCommandBuffer c, cb_t* s) {
+    if (!cfg.clears) return;
+    pthread_mutex_lock(&cl.m);
+    if (cl.n) { if (s) cl_stamp(s, NULL); while (cl.n) cl_run(c, s, cl.owed[0]); }
+    pthread_mutex_unlock(&cl.m);
+}
+// Before a command that names an image.
+static void cl_touch(VkCommandBuffer c, cb_t* s, VkImage i, int how) {
+    att_t* a = cfg.clears ? (att_t*)map_get(&m_att, (uint64_t)i) : NULL;
+    if (!a) return;
+    pthread_mutex_lock(&cl.m);
+    // The game records the first layout change of a new image in a command buffer of its own, which it submits before the one it
+    // is working on. Nothing used the image before, so moving that forward changes nothing.
+    if (how == CL_GONE && !a->used) { pthread_mutex_unlock(&cl.m); return; }
+    if (s) cl_stamp(s, a);
+    if (a->owed) { if (how == CL_GONE) cl_forget(a); else cl_run(c, s, a); }
+    if (how != CL_READ) a->known = false;
+    pthread_mutex_unlock(&cl.m);
+}
+static bool cl_defer(cb_t* s, VkImage i, VkImageLayout l, const VkClearValue* v, uint32_t n, const VkImageSubresourceRange* r) {   // true: nothing to do now
+    att_t* a = cfg.clears ? (att_t*)map_get(&m_att, (uint64_t)i) : NULL;
+    if (!a || !n) return false;
+    pthread_mutex_lock(&cl.m);
+    if (s) cl_stamp(s, a);
+    if (a->owed) { cl_saved(); cl_forget(a); }   // a tracked image has one mip level, one layer and one aspect: this clear replaces the one before
+    bool ok = s && n == 1 && r->aspectMask == a->aspect && l == VK_IMAGE_LAYOUT_GENERAL && cl.n < sizeof cl.owed / sizeof *cl.owed
+              && !atomic_load_explicit(&cl.off, memory_order_relaxed) && !atomic_load_explicit(&g_strict, memory_order_relaxed);
+    if (ok && a->known && !memcmp(&a->val, v, sizeof *v)) cl_saved();
+    else { a->known = false; if (ok) { a->owed = true; a->layout = l; a->val = *v; cl.owed[cl.n++] = a; } }
+    pthread_mutex_unlock(&cl.m);
+    return ok;
+}
+// Returns the pass to begin: the application's own, or its twin that clears.
+static const VkRenderPassBeginInfo* cl_pass(VkCommandBuffer c, cb_t* s, const VkRenderPassBeginInfo* i, VkRenderPassBeginInfo* out, VkClearValue v[8]) {
+    if (!cfg.clears) return i;
+    attfb_t* f = (attfb_t*)map_get(&m_attfb, (uint64_t)i->framebuffer); rp_t* p = (rp_t*)map_get(&m_rp, (uint64_t)i->renderPass);
+    if (!f) { clears_off("unknown framebuffer"); cl_run_all(c, s); return i; }
+    if (p && p->n != f->n) p = NULL;
+    pthread_mutex_lock(&cl.m);
+    if (s) cl_stamp(s, NULL);
+    bool full = !i->renderArea.offset.x && !i->renderArea.offset.y && i->renderArea.extent.width == f->w && i->renderArea.extent.height == f->h; uint32_t bits = 0; att_t* m[2];
+    for (uint32_t k = 0; k < f->n; k++) {
+        att_t* a = f->a[k]; if (!a) continue;
+        a->used = true;
+        if (a->owed) {
+            bool whole = p && full && f->w == a->w && f->h == a->h; uint32_t j = 0; while (p && j < p->nl && p->load[j] != k) j++;
+            if (whole && p->over >> k & 1) { cl_forget(a); cl_saved(); }
+            else if (whole && j < p->nl) { bits |= 1u << j; m[j] = a; }
+            else cl_run(c, s, a);
+        }
+        a->known = false;   // the pass draws into it
+    }
+    if (bits && p->twin[bits]) {
+        for (uint32_t k = 0; k < p->n; k++) v[k] = k < i->clearValueCount ? i->pClearValues[k] : (VkClearValue){0};
+        for (uint32_t j = 0; j < 2; j++) if (bits >> j & 1) { v[p->load[j]] = m[j]->val; cl_forget(m[j]); cl_saved(); }
+        *out = *i; out->renderPass = p->twin[bits]; out->clearValueCount = p->n; out->pClearValues = v; i = out;
+        static atomic_bool said; if (!atomic_exchange(&said, true)) LOG("clears: merged into render passes");
+    } else for (uint32_t j = 0; j < 2; j++) if (bits >> j & 1) { cl_run(c, s, m[j]); m[j]->known = false; }
+    for (uint32_t k = 0; k < cl.n;) if (atomic_load_explicit(&cl.owed[k]->sampled, memory_order_relaxed)) cl_run(c, s, cl.owed[k]); else k++;   // this pass may read it
+    pthread_mutex_unlock(&cl.m);
+    return i;
+}
+static void cl_drawn(VkImageView v) { att_t* a = v ? (att_t*)map_get(&m_attview, (uint64_t)v) : NULL; if (a) { pthread_mutex_lock(&cl.m); a->known = false; pthread_mutex_unlock(&cl.m); } }
+// A buffer that is begun again without having been submitted takes its share of the bookkeeping with it.
+static void cl_begin(cb_t* s, const VkCommandBufferBeginInfo* i) {
+    if (!cfg.clears || !s) return;
+    if (s->first && !s->sent) clears_off("a command buffer was thrown away");
+    if (i && !(i->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) clears_off("command buffers are reused");
+}
+static void submit_order(uint32_t n, const VkCommandBuffer* c, const VkCommandBufferSubmitInfo* c2) {
+    for (uint32_t k = 0; k < n; k++) {
+        cb_t* s = cb_of(c ? c[k] : c2[k].commandBuffer);
+        if (!s || !s->first) continue;
+        pthread_mutex_lock(&cl.m);
+        bool bad = s->sent || s->first <= cl.submitted; if (s->last > cl.submitted) cl.submitted = s->last; s->sent = true;
+        pthread_mutex_unlock(&cl.m);
+        if (bad) clears_off("command buffers are submitted out of order");
+    }
+}
+static void cl_image(const VkImageCreateInfo* i, VkImage img) {
+    if (!cfg.clears || !cl_aspect(i->format) || !(i->usage & (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) || !(i->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) || (i->usage & VK_IMAGE_USAGE_STORAGE_BIT)
+        || i->flags || i->imageType != VK_IMAGE_TYPE_2D || i->mipLevels != 1 || i->arrayLayers != 1 || i->samples != VK_SAMPLE_COUNT_1_BIT || i->sharingMode != VK_SHARING_MODE_EXCLUSIVE) return;
+    for (const VkBaseInStructure* p = i->pNext; p; p = p->pNext) if (p->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) return;
+    pthread_mutex_lock(&cl.m);
+    att_t* a = cl.unused; if (a) cl.unused = a->next;
+    pthread_mutex_unlock(&cl.m);
+    if (!a && !(a = malloc(sizeof *a))) return;
+    memset(a, 0, sizeof *a); a->img = (uint64_t)img; a->aspect = cl_aspect(i->format); a->w = i->extent.width; a->h = i->extent.height;
+    if (!map_put(&m_att, (uint64_t)img, (uint64_t)a)) free(a);
+}
+static void cl_image_gone(VkImage i) {
+    att_t* a = cfg.clears ? (att_t*)map_del(&m_att, (uint64_t)i) : NULL;
+    if (!a) return;
+    pthread_mutex_lock(&cl.m);
+    cl_forget(a); a->next = cl.unused; cl.unused = a;   // reused, never freed: old views may still point here
+    pthread_mutex_unlock(&cl.m);
+}
+static void cl_framebuffer(const VkFramebufferCreateInfo* i, VkFramebuffer fb) {
+    if (!cfg.clears || i->attachmentCount > 8) return;
+    attfb_t* f = calloc(1, sizeof *f); if (!f) return;
+    f->n = i->attachmentCount; f->w = i->width; f->h = i->height;
+    for (uint32_t k = 0; k < f->n; k++) f->a[k] = (att_t*)map_get(&m_attview, (uint64_t)i->pAttachments[k]);
+    if (!map_put(&m_attfb, (uint64_t)fb, (uint64_t)f)) free(f);
+}
+// For up to two attachments that load: the same pass with loadOp CLEAR for one or both. Passes that differ only in load
+// operations are compatible, so the application's framebuffers and pipelines work with all of them.
+#define RP_HOOK(name, info, desc) \
+static VKAPI_ATTR VkResult VKAPI_CALL h_##name(VkDevice d, const info* i, const VkAllocationCallbacks* al, VkRenderPass* out) { \
+    VkResult r = r_##name(d, i, al, out); \
+    if (r != VK_SUCCESS || !cfg.clears || i->attachmentCount > 8) return r; \
+    rp_t* p = calloc(1, sizeof *p); desc at[8]; if (!p) return r; \
+    p->n = i->attachmentCount; \
+    for (uint32_t k = 0; k < p->n; k++) { \
+        const desc* t = &i->pAttachments[k]; \
+        if (!cl_aspect(t->format)) continue; \
+        if (t->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || t->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) p->over |= 1u << k; \
+        else if (t->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && t->initialLayout == VK_IMAGE_LAYOUT_GENERAL && t->finalLayout == VK_IMAGE_LAYOUT_GENERAL && p->nl < 2) p->load[p->nl++] = k; \
+    } \
+    for (uint32_t bits = 1; bits < 1u << p->nl; bits++) { \
+        info ci = *i; memcpy(at, i->pAttachments, p->n * sizeof *at); ci.pAttachments = at; \
+        for (uint32_t j = 0; j < p->nl; j++) if (bits >> j & 1) at[p->load[j]].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; \
+        if (r_##name(d, &ci, NULL, &p->twin[bits]) != VK_SUCCESS) p->twin[bits] = VK_NULL_HANDLE; \
+    } \
+    if (!map_put(&m_rp, (uint64_t)*out, (uint64_t)p)) { for (uint32_t k = 0; k < 4; k++) if (p->twin[k]) r_DestroyRenderPass(d, p->twin[k], NULL); free(p); } \
+    return r; \
+}
+RP_HOOK(CreateRenderPass, VkRenderPassCreateInfo, VkAttachmentDescription)
+RP_HOOK(CreateRenderPass2, VkRenderPassCreateInfo2, VkAttachmentDescription2)
+static VKAPI_ATTR void VKAPI_CALL h_DestroyRenderPass(VkDevice d, VkRenderPass r, const VkAllocationCallbacks* a) {
+    rp_t* p = (rp_t*)map_del(&m_rp, (uint64_t)r);
+    if (p) for (uint32_t k = 0; k < 4; k++) if (p->twin[k]) r_DestroyRenderPass(d, p->twin[k], NULL);
+    free(p); r_DestroyRenderPass(d, r, a);
+}
+
+static bool is_screen(VkImage i) { return map_get(&m_image, (uint64_t)i) & IMG_SWAP; }
 static bool is_full_barrier(const VkDependencyInfo* d) {
     if (d->pNext || d->memoryBarrierCount != 1 || d->bufferMemoryBarrierCount || d->imageMemoryBarrierCount) return false;
     const VkMemoryBarrier2* m = d->pMemoryBarriers;
     return !m->pNext && (m->srcStageMask & ST_ALL) && (m->dstStageMask & ST_ALL);
 }
 
+// Iris puts a barrier with exact stages in front of every copy, clear and pass, on top of the game's full barrier behind each.
+// Those can be noted down like full ones: what was recorded since the last full barrier now also comes before the later work
+// of the named stages. It may come before more than was asked for, never less. False: something in it is not covered.
+static bool note_partial(cb_t* s, const VkDependencyInfo* d) {
+    const VkPipelineStageFlags2 geom = ST_GEOM | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT,
+        xfer = ST_XFER | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT, both = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, known = geom | ST_FRAG | xfer | both | ST_ALL;
+    if (d->pNext || d->imageMemoryBarrierCount || d->bufferMemoryBarrierCount || !d->memoryBarrierCount) return false;
+    VkPipelineStageFlags2 to = 0;
+    for (uint32_t k = 0; k < d->memoryBarrierCount; k++) {
+        const VkMemoryBarrier2* m = &d->pMemoryBarriers[k];
+        if (m->pNext || (m->srcStageMask | m->dstStageMask) & ~known) return false;   // compute, the CPU, anything new
+        to |= m->dstStageMask;
+    }
+    if (to & (geom | both | ST_ALL)) s->pend[D_GEOM] |= s->seen;
+    if (to & (ST_FRAG | both | ST_ALL)) s->pend[D_FRAG] |= s->seen;
+    if (to & (xfer | ST_ALL)) s->pend[D_XFER] |= s->seen;
+    return true;
+}
 static VKAPI_ATTR void VKAPI_CALL h_CmdPipelineBarrier2(VkCommandBuffer c, const VkDependencyInfo* d) {
     if (cfg.stats) atomic_fetch_add_explicit(&st.in, 1, memory_order_relaxed);
     cb_t* s = cb_of(c);
+    if (s && s->in_pass) { s->seen |= W_OTHER; r_CmdPipelineBarrier2(c, d); return; }   // between draws of one pass; nothing of ours may go here
     if (s && is_full_barrier(d)) {
         if (atomic_load_explicit(&g_strict, memory_order_relaxed)) {
             r_CmdPipelineBarrier2(c, d);
-            memset(s, 0, sizeof *s);
+            s->seen = 0; memset(s->pend, 0, sizeof s->pend); s->nr = 0; s->xany = false;
             return;
         }
         for (int i = 0; i < D_COUNT; i++) s->pend[i] |= s->seen;   // emitted lazily, once the consumer is known
         s->seen = 0;
         return;
     }
-    if (s && d->imageMemoryBarrierCount == 1 && !d->bufferMemoryBarrierCount && (map_get(&m_image, (uint64_t)d->pImageMemoryBarriers->image) & IMG_SWAP)
+    if (s && !atomic_load_explicit(&g_strict, memory_order_relaxed) && note_partial(s, d)) return;
+    for (uint32_t k = 0; k < d->imageMemoryBarrierCount; k++) cl_touch(c, s, d->pImageMemoryBarriers[k].image, d->pImageMemoryBarriers[k].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? CL_GONE : CL_READ);
+    if (s && d->imageMemoryBarrierCount == 1 && !d->bufferMemoryBarrierCount && is_screen(d->pImageMemoryBarriers->image)
           && !(d->pImageMemoryBarriers->srcStageMask & ~ST_XFER)) {
         // Swapchain transition around the final blit. The acquire wait now happens at the transfer stage, so the first
         // transition (source stage NONE) has to start from there.
         VkImageMemoryBarrier2 ib = *d->pImageMemoryBarriers; VkDependencyInfo di = *d; di.pImageMemoryBarriers = &ib;
         ib.srcStageMask |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        if (screen_barrier(c, s, d)) return;
         before_xfer(c, s);
         r_CmdPipelineBarrier2(c, &di);
+        if (d->memoryBarrierCount && (ib.dstStageMask & ST_ALL)) s->seen &= ~W_XFER;   // behind the copy: this one covers it
         return;
     }
     if (s) unmodelled(c, s);
@@ -324,7 +703,10 @@ static VKAPI_ATTR void VKAPI_CALL h_CmdPipelineBarrier2(VkCommandBuffer c, const
 }
 static VKAPI_ATTR void VKAPI_CALL h_CmdPipelineBarrier(VkCommandBuffer c, VkPipelineStageFlags a, VkPipelineStageFlags b, VkDependencyFlags f,
         uint32_t mn, const VkMemoryBarrier* m, uint32_t bn, const VkBufferMemoryBarrier* bb, uint32_t in, const VkImageMemoryBarrier* ib) {
-    unmodelled(c, cb_of(c));
+    cb_t* s = cb_of(c);
+    if (s && s->in_pass) { s->seen |= W_OTHER; r_CmdPipelineBarrier(c, a, b, f, mn, m, bn, bb, in, ib); return; }
+    for (uint32_t k = 0; k < in; k++) cl_touch(c, s, ib[k].image, ib[k].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? CL_GONE : CL_READ);
+    unmodelled(c, s);
     r_CmdPipelineBarrier(c, a, b, f, mn, m, bn, bb, in, ib);
 }
 
@@ -332,60 +714,86 @@ static void pass_begin(VkCommandBuffer c, bool small) {
     if (cfg.stats) atomic_fetch_add_explicit(&st.passes, 1, memory_order_relaxed);
     cb_t* s = cb_of(c);
     if (!s) return;
-    before_pass(c, s);
-    s->rp_kind = small ? W_SMALL : W_ATT;
+    before_pass(c, s); s->had_pass = true;
+    s->rp_kind = small ? W_SMALL : W_ATT; s->in_pass = true;
 }
-static void pass_end(VkCommandBuffer c) { cb_t* s = cb_of(c); if (s) s->seen |= s->rp_kind | W_GEOM; }
+static void pass_end(VkCommandBuffer c) { cb_t* s = cb_of(c); if (s) { s->seen |= s->rp_kind | W_GEOM; s->in_pass = false; } }
 static bool fb_small(const VkRenderPassBeginInfo* i) {
     // Unknown and imageless framebuffers count as small, which is the conservative choice.
     return !i->framebuffer || !(map_get(&m_fb, (uint64_t)i->framebuffer) & IMG_KNOWN) || (map_get(&m_fb, (uint64_t)i->framebuffer) & IMG_SMALL);
 }
-static VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass2(VkCommandBuffer c, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* b) { pass_begin(c, fb_small(i)); r_CmdBeginRenderPass2(c, i, b); }
-static VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo* i, VkSubpassContents b) { pass_begin(c, fb_small(i)); r_CmdBeginRenderPass(c, i, b); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass2(VkCommandBuffer c, const VkRenderPassBeginInfo* i, const VkSubpassBeginInfo* b) { VkRenderPassBeginInfo x; VkClearValue v[8]; i = cl_pass(c, cb_of(c), i, &x, v); pass_begin(c, fb_small(i)); r_CmdBeginRenderPass2(c, i, b); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdBeginRenderPass(VkCommandBuffer c, const VkRenderPassBeginInfo* i, VkSubpassContents b) { VkRenderPassBeginInfo x; VkClearValue v[8]; i = cl_pass(c, cb_of(c), i, &x, v); pass_begin(c, fb_small(i)); r_CmdBeginRenderPass(c, i, b); }
 static VKAPI_ATTR void VKAPI_CALL h_CmdEndRenderPass2(VkCommandBuffer c, const VkSubpassEndInfo* e) { r_CmdEndRenderPass2(c, e); pass_end(c); }
 static VKAPI_ATTR void VKAPI_CALL h_CmdEndRenderPass(VkCommandBuffer c) { r_CmdEndRenderPass(c); pass_end(c); }
 static VKAPI_ATTR void VKAPI_CALL h_CmdBeginRendering(VkCommandBuffer c, const VkRenderingInfo* i) {
+    cl_run_all(c, cb_of(c));
+    if (cfg.clears) { for (uint32_t k = 0; k < i->colorAttachmentCount; k++) { cl_drawn(i->pColorAttachments[k].imageView); cl_drawn(i->pColorAttachments[k].resolveImageView); } if (i->pDepthAttachment) { cl_drawn(i->pDepthAttachment->imageView); cl_drawn(i->pDepthAttachment->resolveImageView); } }
     pass_begin(c, i->renderArea.extent.width <= 256 || i->renderArea.extent.height <= 256);
     r_CmdBeginRendering(c, i);
 }
 static VKAPI_ATTR void VKAPI_CALL h_CmdEndRendering(VkCommandBuffer c) { r_CmdEndRendering(c); pass_end(c); }
 
-#define XFER(name, params, args) static VKAPI_ATTR void VKAPI_CALL h_##name params { before_xfer(c, cb_of(c)); r_##name args; }
-XFER(CmdCopyImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageCopy* r), (c, a, al, b, bl, n, r))
-XFER(CmdBlitImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r, VkFilter f), (c, a, al, b, bl, n, r, f))
-XFER(CmdCopyBufferToImage, (VkCommandBuffer c, VkBuffer a, VkImage b, VkImageLayout bl, uint32_t n, const VkBufferImageCopy* r), (c, a, b, bl, n, r))
-XFER(CmdCopyImageToBuffer, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkBuffer b, uint32_t n, const VkBufferImageCopy* r), (c, a, al, b, n, r))
-XFER(CmdClearColorImage, (VkCommandBuffer c, VkImage a, VkImageLayout l, const VkClearColorValue* v, uint32_t n, const VkImageSubresourceRange* r), (c, a, l, v, n, r))
-XFER(CmdClearDepthStencilImage, (VkCommandBuffer c, VkImage a, VkImageLayout l, const VkClearDepthStencilValue* v, uint32_t n, const VkImageSubresourceRange* r), (c, a, l, v, n, r))
-XFER(CmdResolveImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageResolve* r), (c, a, al, b, bl, n, r))
-XFER(CmdCopyImage2, (VkCommandBuffer c, const VkCopyImageInfo2* i), (c, i))
-XFER(CmdBlitImage2, (VkCommandBuffer c, const VkBlitImageInfo2* i), (c, i))
-XFER(CmdCopyBufferToImage2, (VkCommandBuffer c, const VkCopyBufferToImageInfo2* i), (c, i))
-XFER(CmdCopyImageToBuffer2, (VkCommandBuffer c, const VkCopyImageToBufferInfo2* i), (c, i))
-XFER(CmdResolveImage2, (VkCommandBuffer c, const VkResolveImageInfo2* i), (c, i))
+#define XFER_I(name, params, args, touch) static VKAPI_ATTR void VKAPI_CALL h_##name params { cb_t* s_ = cb_of(c); touch; before_xfer(c, s_); r_##name args; }
+#define BLIT(name, params, args, touch, draw) static VKAPI_ATTR void VKAPI_CALL h_##name params { cb_t* s_ = cb_of(c); if (draw) return; touch; before_xfer(c, s_); r_##name args; }
+#define XFER(name, params, args) XFER_I(name, params, args, (void)0)
+#define T(i) cl_touch(c, s_, i, CL_READ)
+#define TW(i) (screen_touch(c, s_, i), cl_touch(c, s_, i, CL_WRITE))
+XFER_I(CmdCopyImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageCopy* r), (c, a, al, b, bl, n, r), T(a); TW(b))
+BLIT(CmdBlitImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageBlit* r, VkFilter f), (c, a, al, b, bl, n, r, f), T(a); TW(b), screen_draw(c, s_, a, al, b, bl, n, r))
+XFER_I(CmdCopyBufferToImage, (VkCommandBuffer c, VkBuffer a, VkImage b, VkImageLayout bl, uint32_t n, const VkBufferImageCopy* r), (c, a, b, bl, n, r), TW(b))
+XFER_I(CmdCopyImageToBuffer, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkBuffer b, uint32_t n, const VkBufferImageCopy* r), (c, a, al, b, n, r), T(a))
+static VKAPI_ATTR void VKAPI_CALL h_CmdClearColorImage(VkCommandBuffer c, VkImage a, VkImageLayout l, const VkClearColorValue* v, uint32_t n, const VkImageSubresourceRange* r) {
+    cb_t* s = cb_of(c); VkClearValue cv = {.color = *v};
+    screen_touch(c, s, a);
+    if (cl_defer(s, a, l, &cv, n, r)) return;
+    if (cfg.stats) atomic_fetch_add_explicit(&st.cl_done, 1, memory_order_relaxed);
+    before_xfer(c, s); r_CmdClearColorImage(c, a, l, v, n, r);
+}
+static VKAPI_ATTR void VKAPI_CALL h_CmdClearDepthStencilImage(VkCommandBuffer c, VkImage a, VkImageLayout l, const VkClearDepthStencilValue* v, uint32_t n, const VkImageSubresourceRange* r) {
+    cb_t* s = cb_of(c);
+    VkClearValue cv; memset(&cv, 0, sizeof cv); cv.depthStencil.depth = v->depth;
+    if (cl_defer(s, a, l, &cv, n, r)) return;
+    if (cfg.stats) atomic_fetch_add_explicit(&st.cl_done, 1, memory_order_relaxed);
+    before_xfer(c, s); r_CmdClearDepthStencilImage(c, a, l, v, n, r);
+}
+XFER_I(CmdResolveImage, (VkCommandBuffer c, VkImage a, VkImageLayout al, VkImage b, VkImageLayout bl, uint32_t n, const VkImageResolve* r), (c, a, al, b, bl, n, r), T(a); TW(b))
+XFER_I(CmdCopyImage2, (VkCommandBuffer c, const VkCopyImageInfo2* i), (c, i), T(i->srcImage); TW(i->dstImage))
+static VKAPI_ATTR void VKAPI_CALL h_CmdBlitImage2(VkCommandBuffer c, const VkBlitImageInfo2* i) {
+    cb_t* s_ = cb_of(c); VkImageBlit r = {i->pRegions->srcSubresource, {i->pRegions->srcOffsets[0], i->pRegions->srcOffsets[1]}, i->pRegions->dstSubresource, {i->pRegions->dstOffsets[0], i->pRegions->dstOffsets[1]}};
+    if (screen_draw(c, s_, i->srcImage, i->srcImageLayout, i->dstImage, i->dstImageLayout, i->regionCount, &r)) return;
+    T(i->srcImage); TW(i->dstImage); before_xfer(c, s_); r_CmdBlitImage2(c, i);
+}
+XFER_I(CmdCopyBufferToImage2, (VkCommandBuffer c, const VkCopyBufferToImageInfo2* i), (c, i), TW(i->dstImage))
+XFER_I(CmdCopyImageToBuffer2, (VkCommandBuffer c, const VkCopyImageToBufferInfo2* i), (c, i), T(i->srcImage))
+XFER_I(CmdResolveImage2, (VkCommandBuffer c, const VkResolveImageInfo2* i), (c, i), T(i->srcImage); TW(i->dstImage))
 XFER(CmdCopyQueryPoolResults, (VkCommandBuffer c, VkQueryPool q, uint32_t f, uint32_t n, VkBuffer b, VkDeviceSize o, VkDeviceSize s, VkQueryResultFlags fl), (c, q, f, n, b, o, s, fl))
 
-static VKAPI_ATTR void VKAPI_CALL h_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { go_strict("compute"); unmodelled(c, cb_of(c)); r_CmdDispatch(c, x, y, z); }
-static VKAPI_ATTR void VKAPI_CALL h_CmdDispatchIndirect(VkCommandBuffer c, VkBuffer b, VkDeviceSize o) { go_strict("compute"); unmodelled(c, cb_of(c)); r_CmdDispatchIndirect(c, b, o); }
-static VKAPI_ATTR void VKAPI_CALL h_CmdExecuteCommands(VkCommandBuffer c, uint32_t n, const VkCommandBuffer* p) { unmodelled(c, cb_of(c)); r_CmdExecuteCommands(c, n, p); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdDispatch(VkCommandBuffer c, uint32_t x, uint32_t y, uint32_t z) { go_strict("compute"); cl_run_all(c, cb_of(c)); unmodelled(c, cb_of(c)); r_CmdDispatch(c, x, y, z); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdDispatchIndirect(VkCommandBuffer c, VkBuffer b, VkDeviceSize o) { go_strict("compute"); cl_run_all(c, cb_of(c)); unmodelled(c, cb_of(c)); r_CmdDispatchIndirect(c, b, o); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdExecuteCommands(VkCommandBuffer c, uint32_t n, const VkCommandBuffer* p) { cl_run_all(c, cb_of(c)); unmodelled(c, cb_of(c)); r_CmdExecuteCommands(c, n, p); }
 static VKAPI_ATTR void VKAPI_CALL h_CmdSetEvent2(VkCommandBuffer c, VkEvent e, const VkDependencyInfo* d) { unmodelled(c, cb_of(c)); r_CmdSetEvent2(c, e, d); }
-static VKAPI_ATTR void VKAPI_CALL h_CmdWaitEvents2(VkCommandBuffer c, uint32_t n, const VkEvent* e, const VkDependencyInfo* d) { unmodelled(c, cb_of(c)); r_CmdWaitEvents2(c, n, e, d); }
+static VKAPI_ATTR void VKAPI_CALL h_CmdWaitEvents2(VkCommandBuffer c, uint32_t n, const VkEvent* e, const VkDependencyInfo* d) { cl_run_all(c, cb_of(c)); unmodelled(c, cb_of(c)); r_CmdWaitEvents2(c, n, e, d); }
 
 static VKAPI_ATTR VkResult VKAPI_CALL h_AllocateCommandBuffers(VkDevice d, const VkCommandBufferAllocateInfo* i, VkCommandBuffer* out) {
     VkResult r = r_AllocateCommandBuffers(d, i, out);
+    if (i->level != VK_COMMAND_BUFFER_LEVEL_PRIMARY) clears_off("secondary command buffers in use");
     if (r == VK_SUCCESS && cfg.narrow) for (uint32_t k = 0; k < i->commandBufferCount; k++) {
         cb_t* s = (cb_t*)map_get(&m_cmd, (uint64_t)out[k]);
-        if (s) { memset(s, 0, sizeof *s); continue; }
+        if (s) { cl_begin(s, NULL); memset(s, 0, sizeof *s); continue; }
         s = calloc(1, sizeof *s);
         if (s && !map_put(&m_cmd, (uint64_t)out[k], (uint64_t)s)) free(s);   // out of memory: this buffer is passed through untouched
     }
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL h_BeginCommandBuffer(VkCommandBuffer c, const VkCommandBufferBeginInfo* i) {
-    cb_t* s = cb_of(c); if (s) memset(s, 0, sizeof *s);
+    cb_t* s = cb_of(c); cl_begin(s, i); if (s) { memset(s, 0, sizeof *s); if (cfg.overlap) s->pend[D_XFER] = W_PIXELS; }
     return r_BeginCommandBuffer(c, i);
 }
-static VKAPI_ATTR VkResult VKAPI_CALL h_EndCommandBuffer(VkCommandBuffer c) { flush(c, cb_of(c)); return r_EndCommandBuffer(c); }
+static VKAPI_ATTR VkResult VKAPI_CALL h_EndCommandBuffer(VkCommandBuffer c) { cb_t* s = cb_of(c); if (s && s->scr) screen_undo(c, s);
+    // Work without a barrier behind it: the next command buffer may start with the barrier for it, which this model cannot see.
+    if (s && s->seen) for (int k = 0; k < D_COUNT; k++) s->pend[k] |= s->seen;
+    flush_end(c, s); return r_EndCommandBuffer(c); }
 
 // The acquire semaphore is waited on at ALL_COMMANDS, which holds back the whole next frame until the compositor returns a
 // buffer. If swapchain images are only ever copied to, only transfers have to wait.
@@ -406,26 +814,48 @@ static VKAPI_ATTR void VKAPI_CALL h_DestroySemaphore(VkDevice d, VkSemaphore s, 
 // Which render targets are small enough that a vertex shader plausibly samples them?
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateImage(VkDevice d, const VkImageCreateInfo* i, const VkAllocationCallbacks* a, VkImage* out) {
     if (i->usage & VK_IMAGE_USAGE_STORAGE_BIT) go_strict("storage image");
-    VkResult r = r_CreateImage(d, i, a, out);
-    for (const VkBaseInStructure* p = i->pNext; r == VK_SUCCESS && p; p = p->pNext) if (p->sType == STYPE_NATIVE_BUFFER) {
-        if (i->usage & ~(VkImageUsageFlags)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) atomic_store(&g_swap_draws, true);
-        map_put(&m_image, (uint64_t)*out, IMG_SWAP); return r;
+    const VkImageUsageFlags copies = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    bool plain = i->imageType == VK_IMAGE_TYPE_2D && i->mipLevels == 1 && i->arrayLayers == 1 && i->samples == VK_SAMPLE_COUNT_1_BIT && i->format == SCREEN_FORMAT, swap = cfg.overlap_all && plain && i->usage == copies;
+    for (const VkBaseInStructure* p = i->pNext; p; p = p->pNext) swap |= p->sType == STYPE_NATIVE_BUFFER;
+    VkImageCreateInfo ci = *i; bool draw = swap && cfg.overlap && plain && !(i->usage & ~copies) && d == sc.dev;
+    if (draw) ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    VkResult r = r_CreateImage(d, &ci, a, out);
+    if (r != VK_SUCCESS && draw) { draw = false; r = r_CreateImage(d, i, a, out); }
+    if (r != VK_SUCCESS) return r;
+    if (swap) {
+        if (i->usage & ~copies) atomic_store(&g_swap_draws, true);
+        map_put(&m_image, (uint64_t)*out, IMG_SWAP);
+        if (draw) screen_image(*out, i);
+        return r;
     }
-    if (r == VK_SUCCESS && (i->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)))
-        map_put(&m_image, (uint64_t)*out, IMG_KNOWN | (i->extent.width <= 256 || i->extent.height <= 256 ? IMG_SMALL : 0));
+    if (i->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        map_put3(&m_image, (uint64_t)*out, IMG_KNOWN | (i->extent.width <= 256 || i->extent.height <= 256 ? IMG_SMALL : 0) | (plain && !i->flags && (i->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ? IMG_SOURCE : 0), (uint64_t)i->extent.width << 32 | i->extent.height, 0);
+    cl_image(i, *out);
     return r;
 }
-static VKAPI_ATTR void VKAPI_CALL h_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a) { map_del(&m_image, (uint64_t)i); r_DestroyImage(d, i, a); }
+// What the graphics buffers of the swapchain are allocated for. Android asks before it creates them.
+#define COLOR_TOO(u) ((u) | (cfg.overlap && !((u) & ~(VkImageUsageFlags)(VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0))
+typedef struct { VkStructureType sType; const void* pNext; VkFormat format; VkImageUsageFlags imageUsage; } gralloc3_t;
+typedef struct { VkStructureType sType; const void* pNext; VkFormat format; VkImageUsageFlags imageUsage; uint32_t swapchainImageUsage; } gralloc4_t;
+static PFN_vkVoidFunction r_gralloc[4];
+static VKAPI_ATTR VkResult VKAPI_CALL h_GetSwapchainGrallocUsageANDROID(VkDevice d, VkFormat f, VkImageUsageFlags u, int* o) { return ((VkResult (VKAPI_PTR*)(VkDevice, VkFormat, VkImageUsageFlags, int*))r_gralloc[0])(d, f, COLOR_TOO(u), o); }
+static VKAPI_ATTR VkResult VKAPI_CALL h_GetSwapchainGrallocUsage2ANDROID(VkDevice d, VkFormat f, VkImageUsageFlags u, uint32_t su, uint64_t* co, uint64_t* pr) { return ((VkResult (VKAPI_PTR*)(VkDevice, VkFormat, VkImageUsageFlags, uint32_t, uint64_t*, uint64_t*))r_gralloc[1])(d, f, COLOR_TOO(u), su, co, pr); }
+static VKAPI_ATTR VkResult VKAPI_CALL h_GetSwapchainGrallocUsage3ANDROID(VkDevice d, const gralloc3_t* i, uint64_t* o) { gralloc3_t x = *i; x.imageUsage = COLOR_TOO(x.imageUsage); return ((VkResult (VKAPI_PTR*)(VkDevice, const gralloc3_t*, uint64_t*))r_gralloc[2])(d, &x, o); }
+static VKAPI_ATTR VkResult VKAPI_CALL h_GetSwapchainGrallocUsage4ANDROID(VkDevice d, const gralloc4_t* i, uint64_t* o) { gralloc4_t x = *i; x.imageUsage = COLOR_TOO(x.imageUsage); return ((VkResult (VKAPI_PTR*)(VkDevice, const gralloc4_t*, uint64_t*))r_gralloc[3])(d, &x, o); }
+static VKAPI_ATTR void VKAPI_CALL h_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a) { map_del(&m_image, (uint64_t)i); cl_image_gone(i); screen_image_gone(i); r_DestroyImage(d, i, a); }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateImageView(VkDevice d, const VkImageViewCreateInfo* i, const VkAllocationCallbacks* a, VkImageView* out) {
     VkResult r = r_CreateImageView(d, i, a, out);
     uint64_t k = map_get(&m_image, (uint64_t)i->image);
     if (r == VK_SUCCESS && k) map_put(&m_view, (uint64_t)*out, k);
+    uint64_t t = r == VK_SUCCESS && cfg.clears ? map_get(&m_att, (uint64_t)i->image) : 0;
+    if (t && !map_put(&m_attview, (uint64_t)*out, t)) clears_off("out of memory");   // the view would go unnoticed
     return r;
 }
-static VKAPI_ATTR void VKAPI_CALL h_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* a) { map_del(&m_view, (uint64_t)v); r_DestroyImageView(d, v, a); }
+static VKAPI_ATTR void VKAPI_CALL h_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* a) { map_del(&m_view, (uint64_t)v); if (cfg.clears) map_del(&m_attview, (uint64_t)v); r_DestroyImageView(d, v, a); }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* i, const VkAllocationCallbacks* a, VkFramebuffer* out) {
     VkResult r = r_CreateFramebuffer(d, i, a, out);
     if (r != VK_SUCCESS || (i->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT)) return r;
+    cl_framebuffer(i, *out);
     uint64_t k = IMG_KNOWN;
     for (uint32_t n = 0; n < i->attachmentCount; n++) {
         uint64_t v = map_get(&m_view, (uint64_t)i->pAttachments[n]);
@@ -434,11 +864,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateFramebuffer(VkDevice d, const VkFr
     map_put(&m_fb, (uint64_t)*out, k);
     return r;
 }
-static VKAPI_ATTR void VKAPI_CALL h_DestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks* a) { map_del(&m_fb, (uint64_t)f); r_DestroyFramebuffer(d, f, a); }
+static VKAPI_ATTR void VKAPI_CALL h_DestroyFramebuffer(VkDevice d, VkFramebuffer f, const VkAllocationCallbacks* a) { map_del(&m_fb, (uint64_t)f); if (cfg.clears) free((void*)map_del(&m_attfb, (uint64_t)f)); r_DestroyFramebuffer(d, f, a); }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDescriptorSetLayout(VkDevice d, const VkDescriptorSetLayoutCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorSetLayout* out) {
     for (uint32_t k = 0; k < i->bindingCount; k++) switch (i->pBindings[k].descriptorType) {
         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: go_strict("storage descriptor"); break;
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: if (i->pBindings[k].stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT) atomic_store(&g_frag_texel, true); break;
         default: break;
     }
     // Every layout with a vertex-stage texel buffer gets a storage buffer binding after its last one (pull.h).
@@ -482,7 +913,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDescriptorPool(VkDevice d, const V
     free(s);
     return r;
 }
-static _Thread_local hot_t hot_dsl[HOT], hot_ren[HOT];
+static _Thread_local hot_t hot_dsl[HOT], hot_ren[HOT], hot_att[HOT];
 static VKAPI_ATTR VkResult VKAPI_CALL h_AllocateDescriptorSets(VkDevice d, const VkDescriptorSetAllocateInfo* i, VkDescriptorSet* out) {
     VkResult r = r_AllocateDescriptorSets(d, i, out);
     // Sets without a texel buffer are not recorded: they never see a texel buffer write, so a stale entry cannot be used.
@@ -496,8 +927,10 @@ static VKAPI_ATTR void VKAPI_CALL h_UpdateDescriptorSets(VkDevice d, uint32_t n,
     if (n > MAXD) { h_UpdateDescriptorSets(d, MAXD, w, 0, NULL); h_UpdateDescriptorSets(d, n - MAXD, w + MAXD, cn, cp); return; }
     VkWriteDescriptorSet nw[MAXD * 2]; VkDescriptorBufferInfo nb[MAXI]; uint32_t used = 0, total = n; bool changed = false; hot_t* cache = hot_ren;
     for (uint32_t k = 0; k < n; k++) {
-        uint32_t m = w[k].descriptorCount;
-        if (w[k].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || w[k].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+        uint32_t m = w[k].descriptorCount; VkDescriptorType t0 = w[k].descriptorType;
+        if (t0 == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || t0 == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || t0 == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {   // shaders may read this depth image
+            for (uint32_t j = 0; cfg.clears && j < m; j++) { att_t* x = (att_t*)map_hot(&m_attview, hot_att, (uint64_t)w[k].pImageInfo[j].imageView); if (x && !atomic_load_explicit(&x->sampled, memory_order_relaxed)) atomic_store(&x->sampled, true); }
+        } else if (w[k].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || w[k].descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
             bool any = false;
             for (uint32_t j = 0; j < m; j++) any |= map_hot(&m_ren, cache, (uint64_t)w[k].pBufferInfo[j].buffer) != 0;
             if (!any || m > MAXI - used) continue;
@@ -524,7 +957,7 @@ static VkBufferCreateInfo pull_buffer(const VkBufferCreateInfo* i) {
 }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateBuffer(VkDevice d, const VkBufferCreateInfo* i, const VkAllocationCallbacks* a, VkBuffer* out) { 
     VkBufferCreateInfo c = pull_buffer(i); VkResult r = r_CreateBuffer(d, &c, a, out);
-    if (r == VK_SUCCESS) ren_track(*out, &c);
+    if (r == VK_SUCCESS) { ren_track(*out, &c); buf_track(*out, i); }
     return r;
 }
 static VKAPI_ATTR void VKAPI_CALL h_GetDeviceBufferMemoryRequirements(VkDevice d, const VkDeviceBufferMemoryRequirements* i, VkMemoryRequirements2* m) {
@@ -651,6 +1084,13 @@ static void pc_open(VkDevice d, const uint8_t uuid[VK_UUID_SIZE]) {
 }
 
 // ---------------------------------------------------------------- pipelines: drop divisor state, attach the cache
+static map_t m_empty_pc = MAP;   // the application's own pipeline caches that started out empty
+static VKAPI_ATTR VkResult VKAPI_CALL h_CreatePipelineCache(VkDevice d, const VkPipelineCacheCreateInfo* i, const VkAllocationCallbacks* a, VkPipelineCache* out) {
+    VkResult r = r_CreatePipelineCache(d, i, a, out);
+    if (r == VK_SUCCESS && cfg.cache && !i->initialDataSize) map_put(&m_empty_pc, (uint64_t)*out, 1);
+    return r;
+}
+static VKAPI_ATTR void VKAPI_CALL h_DestroyPipelineCache(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks* a) { map_del(&m_empty_pc, (uint64_t)c); r_DestroyPipelineCache(d, c, a); }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateGraphicsPipelines(VkDevice d, VkPipelineCache c, uint32_t n, const VkGraphicsPipelineCreateInfo* in, const VkAllocationCallbacks* a, VkPipeline* out) {
     enum { MAXS = 5 };
     struct { VkPipelineVertexInputStateCreateInfo vi; VkPipelineShaderStageCreateInfo st[MAXS]; VkShaderModule tmp; VkPipelineFragmentShadingRateStateCreateInfoKHR rate; }* x = calloc(n, sizeof *x);
@@ -677,7 +1117,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateGraphicsPipelines(VkDevice d, VkPi
             break;
         }
     }
-    bool ours = !c && pc && d == pc_dev;
+    // Iris creates an empty cache and never saves it. Ours is used instead, so that shaders survive a restart.
+    bool ours = pc && d == pc_dev && (!c || map_get(&m_empty_pc, (uint64_t)c));
     VkResult r = r_CreateGraphicsPipelines(d, ours ? pc : c, n, ci, a, out);
     if (ours) atomic_fetch_add(&pc_dirty, 1);
     if (cfg.stats) atomic_fetch_add(&st.pipelines, n);
@@ -789,7 +1230,7 @@ static inline bool ren_descriptor(VkDescriptorBufferInfo* b, hot_t* cache) {   /
     return true;
 }
 static VKAPI_ATTR void VKAPI_CALL h_DestroyBuffer(VkDevice d, VkBuffer b, const VkAllocationCallbacks* a) {
-    map_del(&m_bind, (uint64_t)b);
+    map_del(&m_bind, (uint64_t)b); if (cfg.overlap) map_del(&m_buf, (uint64_t)b);
     ren_t* r = b ? ren_get(b) : NULL;
     if (r) { map_del(&m_ren, (uint64_t)b); pthread_mutex_lock(&ren_lock); if (r->cur) ren_retire(r->cur); pthread_mutex_unlock(&ren_lock); free(r); }
     r_DestroyBuffer(d, b, a);
@@ -816,7 +1257,7 @@ static VKAPI_ATTR void VKAPI_CALL h_CmdCopyBuffer2(VkCommandBuffer c, const VkCo
 static VKAPI_ATTR void VKAPI_CALL h_CmdUpdateBuffer(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkDeviceSize n, const void* p) { ren_giveup(c, b); before_xfer(c, cb_of(c)); r_CmdUpdateBuffer(c, b, o, n, p); }
 static VKAPI_ATTR void VKAPI_CALL h_CmdFillBuffer(VkCommandBuffer c, VkBuffer b, VkDeviceSize o, VkDeviceSize n, uint32_t v) { ren_giveup(c, b); before_xfer(c, cb_of(c)); r_CmdFillBuffer(c, b, o, n, v); }
 static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDescriptorUpdateTemplate(VkDevice d, const VkDescriptorUpdateTemplateCreateInfo* i, const VkAllocationCallbacks* a, VkDescriptorUpdateTemplate* out) {
-    ren_disable("descriptor templates in use"); return r_CreateDescriptorUpdateTemplate(d, i, a, out);
+    ren_disable("descriptor templates in use"); clears_off("descriptor templates in use"); return r_CreateDescriptorUpdateTemplate(d, i, a, out);
 }
 // Called for every submission: slots are recycled by watching our own timeline semaphore.
 static uint64_t ren_submit(VkQueue q) {
@@ -859,9 +1300,9 @@ static void count_submit(void) {
     frame_t a, w; int na, nw; sum(f, N, 0, &a, &na); sum(f, N, 25, &w, &nw); n = 0;
 #define SPLIT "run %.1f, core %.1f, gpu %.1f, alloc %.1f, other %.1f ms, %.0f copies %.2f MB"
 #define PARTS(x) (x).run, (x).core, (x).gpu, (x).alloc, fmaxf(0, (x).ms - (x).run - (x).core - (x).gpu), (x).copies, (x).mb
-    float ps = atomic_exchange(&st.passes, 0) / (float)N, bo = atomic_exchange(&st.out, 0) / (float)N, bi = atomic_exchange(&st.in, 0) / (float)N, rn = atomic_exchange(&st.renamed, 0) / (float)N;   // LOG may evaluate twice
-    LOG("%.0f fps, frame p50 %.1f p95 %.1f p99 %.1f max %.1f ms | all: " SPLIT " | %d over 25 ms: " SPLIT " | %.1f passes, %.1f barriers of %.1f, %.1f renamed, %u pipelines%s",
-        1000 / a.ms, ms[N / 2], ms[N * 95 / 100], ms[N * 99 / 100], ms[N - 1], PARTS(a), nw, PARTS(w), ps, bo, bi, rn, atomic_load(&st.pipelines), atomic_load(&g_strict) ? " [strict]" : "");
+    float ps = atomic_exchange(&st.passes, 0) / (float)N, bo = atomic_exchange(&st.out, 0) / (float)N, bi = atomic_exchange(&st.in, 0) / (float)N, rn = atomic_exchange(&st.renamed, 0) / (float)N, cf = atomic_exchange(&st.cl_free, 0) / (float)N, cd = atomic_exchange(&st.cl_done, 0) / (float)N, pw = atomic_exchange(&st.pixwaits, 0) / (float)N;   // LOG may evaluate twice
+    LOG("%.0f fps, frame p50 %.1f p95 %.1f p99 %.1f max %.1f ms | all: " SPLIT " | %d over 25 ms: " SPLIT " | %.1f passes, %.1f barriers of %.1f, %.1f renamed, %.1f clears saved, %.1f run, %.1f waits for pixels, %u pipelines%s",
+        1000 / a.ms, ms[N / 2], ms[N * 95 / 100], ms[N * 99 / 100], ms[N - 1], PARTS(a), nw, PARTS(w), ps, bo, bi, rn, cf, cd, pw, atomic_load(&st.pipelines), atomic_load(&g_strict) ? " [strict]" : "");
 }
 static VKAPI_ATTR VkResult VKAPI_CALL h_WaitSemaphores(VkDevice d, const VkSemaphoreWaitInfo* i, uint64_t to) { uint64_t t = now_ns(); VkResult r = r_WaitSemaphores(d, i, to); atomic_fetch_add(&st.gpu_ns, now_ns() - t); return r; }
 static VKAPI_ATTR VkResult VKAPI_CALL h_WaitForFences(VkDevice d, uint32_t n, const VkFence* f, VkBool32 all, uint64_t to) { uint64_t t = now_ns(); VkResult r = r_WaitForFences(d, n, f, all, to); atomic_fetch_add(&st.gpu_ns, now_ns() - t); return r; }
@@ -922,6 +1363,18 @@ static void boost(void) {
 }
 static VKAPI_ATTR VkResult VKAPI_CALL h_QueueSubmit(VkQueue q, uint32_t n, const VkSubmitInfo* s, VkFence f) {
     boost(); count_submit();
+    if (cfg.clears) for (uint32_t k = 0; k < n; k++) submit_order(s[k].commandBufferCount, s[k].pCommandBuffers, NULL);
+    // A picture that is drawn to the screen starts at the colour output stage, whatever the application waits at.
+    enum { MAXB = 8, MAXW = 16 }; VkSubmitInfo si[MAXB]; VkPipelineStageFlags w[MAXW]; uint32_t used = 0;
+    if (atomic_load_explicit(&sc.used, memory_order_relaxed)) {
+        for (uint32_t k = 0; k < n; k++) used += s[k].waitSemaphoreCount;
+        if (n > MAXB || used > MAXW) screen_off("a very large submission");
+        else {
+            used = 0;
+            for (uint32_t k = 0; k < n; k++) { si[k] = s[k]; si[k].pWaitDstStageMask = w + used; for (uint32_t j = 0; j < s[k].waitSemaphoreCount; j++) w[used++] = s[k].pWaitDstStageMask[j] | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; }
+            s = si;
+        }
+    }
     VkResult r = r_QueueSubmit(q, n, s, f);
     if (r == VK_SUCCESS && ren.on) {   // old-style submit: signal our semaphore with an empty batch behind it
         VkSemaphoreSubmitInfo x = {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ren.done, .value = ren_submit(q), .stageMask = ST_ALL};
@@ -931,39 +1384,39 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_QueueSubmit(VkQueue q, uint32_t n, const
     return r;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL h_QueueSubmit2(VkQueue q, uint32_t n, const VkSubmitInfo2* s, VkFence f) {
-    enum { MAXB = 16, MAXW = 16, MAXG = 8 };
+    enum { MAXB = 16, MAXS = 48 };
     boost(); count_submit();
-    VkSubmitInfo2 si[MAXB]; VkSemaphoreSubmitInfo wi[MAXW], gi[MAXG]; uint32_t used = 0;
-    bool waits = cfg.narrow && !atomic_load_explicit(&g_swap_draws, memory_order_relaxed), signal = ren.on;
-    if (!n || n > MAXB || s[n - 1].signalSemaphoreInfoCount >= MAXG) {
-        VkResult r = r_QueueSubmit2(q, n, s, f);
-        if (r == VK_SUCCESS && signal && n) {
-            gi[0] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ren.done, .value = ren_submit(q), .stageMask = ST_ALL};
-            VkSubmitInfo2 e = {VK_STRUCTURE_TYPE_SUBMIT_INFO_2, .signalSemaphoreInfoCount = 1, .pSignalSemaphoreInfos = gi};
-            r_QueueSubmit2(q, 1, &e, VK_NULL_HANDLE);
-        }
-        return r;
-    }
+    if (cfg.clears) for (uint32_t k = 0; k < n; k++) submit_order(s[k].commandBufferInfoCount, NULL, s[k].pCommandBufferInfos);
+    if (!n) return r_QueueSubmit2(q, n, s, f);
+    VkSubmitInfo2 si_[MAXB], *si = si_; VkSemaphoreSubmitInfo x_[MAXS], *x = x_; uint32_t total = 1;
+    for (uint32_t i = 0; i < n; i++) total += s[i].waitSemaphoreInfoCount + s[i].signalSemaphoreInfoCount;
+    void* heap = n > MAXB || total > MAXS ? malloc(n * sizeof *si + total * sizeof *x) : NULL;
+    if (heap) { si = heap; x = (VkSemaphoreSubmitInfo*)(si + n); }
+    else if (n > MAXB || total > MAXS) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    bool waits = cfg.narrow && !atomic_load_explicit(&g_swap_draws, memory_order_relaxed), drawn = atomic_load_explicit(&sc.used, memory_order_relaxed);
     for (uint32_t i = 0; i < n; i++) {
-        si[i] = s[i];
-        if (!waits || !s[i].waitSemaphoreInfoCount || used + s[i].waitSemaphoreInfoCount > MAXW) continue;
-        VkSemaphoreSubmitInfo* w = wi + used; used += s[i].waitSemaphoreInfoCount;
-        for (uint32_t k = 0; k < s[i].waitSemaphoreInfoCount; k++) {
-            w[k] = s[i].pWaitSemaphoreInfos[k];
-            if (w[k].stageMask == ST_ALL && map_get(&m_acquire, (uint64_t)w[k].semaphore)) {
+        si[i] = s[i]; bool drew = false;
+        for (uint32_t k = 0; drawn && k < s[i].commandBufferInfoCount; k++) { cb_t* b = cb_of(s[i].pCommandBufferInfos[k].commandBuffer); drew |= b && b->drew; }
+        si[i].pWaitSemaphoreInfos = x;
+        for (uint32_t k = 0; k < s[i].waitSemaphoreInfoCount; k++, x++) {
+            *x = s[i].pWaitSemaphoreInfos[k];
+            if (!waits || !map_get(&m_acquire, (uint64_t)x->semaphore)) continue;
+            if (x->stageMask == ST_ALL) {
                 static atomic_bool said; if (!atomic_exchange(&said, true)) LOG("swapchain wait: only the final copy waits");
-                w[k].stageMask = ST_XFER;
-            }
+                x->stageMask = drew ? COL : drawn ? ST_XFER | COL : ST_XFER;
+            } else if (drawn) x->stageMask |= COL;
         }
-        si[i].pWaitSemaphoreInfos = w;
+        // The game signals "ready to present" after its transfers. If the picture was drawn, that has to include drawing.
+        si[i].pSignalSemaphoreInfos = x;
+        for (uint32_t k = 0; k < s[i].signalSemaphoreInfoCount; k++, x++) { *x = s[i].pSignalSemaphoreInfos[k]; if (drawn) x->stageMask |= COL; }
     }
-    if (signal) {
-        VkSubmitInfo2* l = &si[n - 1];
-        for (uint32_t k = 0; k < l->signalSemaphoreInfoCount; k++) gi[k] = l->pSignalSemaphoreInfos[k];
-        gi[l->signalSemaphoreInfoCount++] = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ren.done, .value = ren_submit(q), .stageMask = ST_ALL};
-        l->pSignalSemaphoreInfos = gi;
+    if (ren.on) {   // behind the last batch's own signals
+        *x = (VkSemaphoreSubmitInfo){VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = ren.done, .value = ren_submit(q), .stageMask = ST_ALL};
+        si[n - 1].signalSemaphoreInfoCount++;
     }
-    return r_QueueSubmit2(q, n, si, f);
+    VkResult r = r_QueueSubmit2(q, n, si, f);
+    free(heap);
+    return r;
 }
 
 // ---------------------------------------------------------------- physical device and device
@@ -1032,6 +1485,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDevice(VkPhysicalDevice p, const V
     for (uint32_t i = 0; i < in->enabledExtensionCount; i++)
         if (!fake_divisor || strcmp(in->ppEnabledExtensionNames[i], VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME)) ext[ci.enabledExtensionCount++] = in->ppEnabledExtensionNames[i];
     ci.ppEnabledExtensionNames = ext;
+    for (uint32_t i = 0; i < in->enabledExtensionCount; i++)   // other ways to show an image to a shader or to change it
+        if (strstr(in->ppEnabledExtensionNames[i], "push_descriptor") || strstr(in->ppEnabledExtensionNames[i], "descriptor_buffer") || strstr(in->ppEnabledExtensionNames[i], "host_image_copy")) clears_off(in->ppEnabledExtensionNames[i]);
     // Unlink the divisor feature struct for the duration of the call, then restore the caller's chain.
     VkBaseOutStructure *prev = NULL, *cut = NULL;
     if (fake_divisor) for (VkBaseOutStructure* s = (void*)ci.pNext; s; prev = s, s = s->pNext)
@@ -1058,7 +1513,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL h_CreateDevice(VkPhysicalDevice p, const V
 #define ALIAS(n) if (!r_##n) r_##n = (PFN_vk##n)real_gdpa(*out, "vk" #n "KHR");
     ALIAS(CmdPipelineBarrier2) ALIAS(QueueSubmit2) ALIAS(CmdBeginRenderPass2) ALIAS(CmdEndRenderPass2) ALIAS(CmdBeginRendering) ALIAS(CmdEndRendering) ALIAS(GetDeviceBufferMemoryRequirements) ALIAS(BindBufferMemory2) ALIAS(GetSemaphoreCounterValue) ALIAS(WaitSemaphores)
     r_AcquireImageANDROID = real_gdpa(*out, "vkAcquireImageANDROID");
-    if (!r_CmdPipelineBarrier2 && cfg.narrow) { cfg.narrow = false; LOG("driver has no synchronization2: barrier narrowing off"); }
+    r_gralloc[0] = real_gdpa(*out, "vkGetSwapchainGrallocUsageANDROID"); r_gralloc[1] = real_gdpa(*out, "vkGetSwapchainGrallocUsage2ANDROID"); r_gralloc[2] = real_gdpa(*out, "vkGetSwapchainGrallocUsage3ANDROID"); r_gralloc[3] = real_gdpa(*out, "vkGetSwapchainGrallocUsage4ANDROID");
+    screen_device(*out, false);
+    if (!r_CmdPipelineBarrier2 && cfg.narrow) { cfg.narrow = cfg.clears = cfg.overlap = cfg.overlap_all = false; LOG("driver has no synchronization2: barrier narrowing off"); }
     VkPhysicalDeviceProperties2 pr = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     r_GetPhysicalDeviceProperties2(p, &pr);
     LOG("device %s, driver %#x: divisor %s, sync %s, pull %s, rename %s, cache %s", pr.properties.deviceName, pr.properties.driverVersion, fake_divisor ? "emulated" : "native", cfg.narrow ? "narrow" : "full", cfg.pull ? "ssbo" : "texel", cfg.rename ? "on" : "off", cfg.cache ? "on" : "off");
@@ -1070,6 +1527,7 @@ static VKAPI_ATTR void VKAPI_CALL h_DestroyDevice(VkDevice d, const VkAllocation
     pthread_mutex_lock(&pc_lock);
     if (pc && d == pc_dev) { if (atomic_exchange(&pc_dirty, 0)) pc_save(); r_DestroyPipelineCache(d, pc, NULL); pc = VK_NULL_HANDLE; pc_dev = NULL; }
     pthread_mutex_unlock(&pc_lock);
+    screen_device(d, true);
     if (d == ren_dev) { ren.on = false; r_DestroySemaphore(d, ren.done, NULL); }   // the process ends with its device; arenas go with it
     r_DestroyDevice(d, a);
 }
@@ -1081,26 +1539,26 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL h_GetInstanceProcAddr(VkInstance
 #define HK(n) {"vk" #n, (PFN_vkVoidFunction)h_##n}, {"vk" #n "KHR", (PFN_vkVoidFunction)h_##n}
 static const struct { const char* name; PFN_vkVoidFunction fn; } inst_hooks[] = {
     H(EnumerateDeviceExtensionProperties), H(GetPhysicalDeviceFeatures), HK(GetPhysicalDeviceFeatures2), HK(GetPhysicalDeviceProperties2), H(CreateDevice), H(GetInstanceProcAddr), H(GetDeviceProcAddr)
-}, dev_hooks[] = { H(CreateShaderModule), H(DestroyShaderModule), H(GetDeviceProcAddr), H(DestroyDevice), H(CreateGraphicsPipelines) }, stat_hooks[] = { HK(WaitSemaphores), H(WaitForFences), H(AllocateMemory) }, submit_hooks[] = { H(QueueSubmit), HK(QueueSubmit2) }, both_hooks[] = { H(UpdateDescriptorSets), H(CreateBuffer) }, ren_hooks[] = {
+}, dev_hooks[] = { H(CreatePipelineCache), H(DestroyPipelineCache), H(CreateShaderModule), H(DestroyShaderModule), H(GetDeviceProcAddr), H(DestroyDevice), H(CreateGraphicsPipelines) }, stat_hooks[] = { HK(WaitSemaphores), H(WaitForFences), H(AllocateMemory) }, submit_hooks[] = { H(QueueSubmit), HK(QueueSubmit2) }, both_hooks[] = { H(UpdateDescriptorSets), H(CreateBuffer), H(DestroyBuffer) }, ren_hooks[] = {
     H(DestroyBuffer), H(MapMemory), H(UnmapMemory), H(FreeMemory), H(BindBufferMemory), HK(BindBufferMemory2), H(CmdCopyBuffer), HK(CmdCopyBuffer2), H(CmdUpdateBuffer), H(CmdFillBuffer), H(QueueSubmit), HK(QueueSubmit2), HK(CreateDescriptorUpdateTemplate)
 }, pull_hooks[] = {
     H(CreatePipelineLayout), H(DestroyPipelineLayout), H(DestroyDescriptorSetLayout), H(CreateDescriptorPool), H(AllocateDescriptorSets),
     H(CreateBufferView), H(DestroyBufferView), HK(GetDeviceBufferMemoryRequirements), H(CreateDescriptorSetLayout)
 }, sync_hooks[] = {
-    H(AllocateCommandBuffers), H(BeginCommandBuffer), H(EndCommandBuffer), H(CreateDescriptorSetLayout), H(CreateFramebuffer), H(DestroyFramebuffer),
+    H(AllocateCommandBuffers), H(BeginCommandBuffer), H(EndCommandBuffer), H(CreateDescriptorSetLayout), H(CreateFramebuffer), H(DestroyFramebuffer), H(CreateRenderPass), HK(CreateRenderPass2), H(DestroyRenderPass),
     H(CreateImageView), H(DestroyImageView), H(CreateImage), H(DestroyImage), H(CmdPipelineBarrier), HK(CmdPipelineBarrier2), HK(CmdBeginRenderPass2), HK(CmdEndRenderPass2),
     H(CmdBeginRenderPass), H(CmdEndRenderPass), HK(CmdBeginRendering), HK(CmdEndRendering), H(CmdCopyBuffer), H(CmdCopyImage), H(CmdBlitImage), H(CmdCopyBufferToImage),
     H(CmdCopyImageToBuffer), H(CmdUpdateBuffer), H(CmdFillBuffer), H(CmdClearColorImage), H(CmdClearDepthStencilImage), H(CmdResolveImage), HK(CmdCopyBuffer2), HK(CmdCopyImage2),
     HK(CmdBlitImage2), HK(CmdCopyBufferToImage2), HK(CmdCopyImageToBuffer2), HK(CmdResolveImage2), H(CmdCopyQueryPoolResults), H(CmdDispatch), H(CmdDispatchIndirect),
-    H(CmdExecuteCommands), HK(CmdSetEvent2), HK(CmdWaitEvents2), HK(QueueSubmit2), H(DestroySemaphore), H(AcquireImageANDROID)
+    H(CmdExecuteCommands), HK(CmdSetEvent2), HK(CmdWaitEvents2), HK(QueueSubmit2), H(DestroySemaphore), H(AcquireImageANDROID), H(GetSwapchainGrallocUsageANDROID), H(GetSwapchainGrallocUsage2ANDROID), H(GetSwapchainGrallocUsage3ANDROID), H(GetSwapchainGrallocUsage4ANDROID)
 };
 #define FIND(t) for (size_t k = 0; k < sizeof t / sizeof *t; k++) if (!strcmp(name, t[k].name)) return t[k].fn;
 static PFN_vkVoidFunction find_device_hook(const char* name) {
     FIND(dev_hooks)
     if (cfg.stats) FIND(stat_hooks)
-    if (cfg.stats || cfg.prio) FIND(submit_hooks)
+    if (cfg.stats || cfg.prio || cfg.clears) FIND(submit_hooks)
     if (cfg.pull) FIND(pull_hooks)
-    if (cfg.pull || cfg.rename) FIND(both_hooks)
+    if (cfg.pull || cfg.rename || cfg.clears || cfg.overlap) FIND(both_hooks)
     if (cfg.rename) FIND(ren_hooks)
     if (cfg.narrow || cfg.stats) FIND(sync_hooks)
     return NULL;
@@ -1186,6 +1644,9 @@ static void init(void) {
     cfg.prio = !setting_is("prio", "0", false); cfg.pin = cfg.prio && !setting_is("prio", "nice", false);
     cfg.vstore = !setting_is("vstore", "0", false);
     cfg.blur = !setting_is("blur", "0", false);
+    cfg.clears = cfg.narrow && !setting_is("clears", "0", false);
+    cfg.overlap_all = cfg.narrow && setting_is("overlap", "all", false);   // for bench.c, which has no swapchain: images that can only be copied stand in for one
+    cfg.overlap = cfg.narrow && !setting_is("overlap", "0", false);
     cfg.rgss = !setting_is("rgss", "0", false);
     cfg.pull = !setting_is("pull", "texel", false);
     cfg.stats = setting_is("stats", "1", false);
