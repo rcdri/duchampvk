@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 # Interleaved comparison at a locked GPU clock (inside the thermal ceiling). Restores the clock setting on exit.
 #   compare.sh <opp index> <rounds> <seconds> [passes] [copies] -- name=ENV,ENV:driver.so ...
 set -u; cd "$(dirname "$0")/../out"

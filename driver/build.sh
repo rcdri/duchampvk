@@ -1,4 +1,4 @@
-#!/data/data/com.termux/files/usr/bin/bash
+#!/usr/bin/env bash
 # Builds the driver layer and the benchmark into out/.
 set -eu; cd "$(dirname "$0")"; mkdir -p out
 F="-O2 -Iinclude -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-sign-compare"
